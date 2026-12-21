@@ -1,0 +1,328 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: RLPort — validation et compilation
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: "Une seule étape. Préflight en premier."
+        type: choice
+        default: preflight
+        options:
+          - preflight
+          - llvm
+          - fex
+          - i386
+          - dock
+          - windows
+          - moltenvk
+          - zink
+          - mesa-d3d12
+          - vulkan-pe
+          - kosmickrisp
+          - ipa
+      budget_verified:
+        description: "Quota du compte et stockage vérifiés; blocage des dépenses activé"
+        type: boolean
+        default: false
+      minutes:
+        description: "Temps MAX réservé pour cette étape macOS, après vérification du quota"
+        type: number
+        default: 8
+
+permissions:
+  contents: read
+concurrency:
+  group: rlport-manual-build
+  cancel-in-progress: false
+jobs:
+  guard:
+    if: inputs.budget_verified
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      stage: ${{ steps.gate.outputs.stage }}
+      minutes: ${{ steps.gate.outputs.minutes }}
+    steps:
+      - id: gate
+        env:
+          STAGE: ${{ inputs.stage }}
+          MINUTES: ${{ inputs.minutes }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          stage = os.environ["STAGE"]
+          limit = int(os.environ["MINUTES"])
+          stages = {"preflight", "llvm", "fex", "i386", "dock", "windows", "moltenvk", "zink", "mesa-d3d12", "vulkan-pe", "kosmickrisp", "ipa"}
+          if stage not in stages or not (1 <= limit <= (10 if stage == "preflight" else 180)):
+              raise SystemExit("Invalid stage or time limit; preflight <= 10, other stages <= 180 minutes")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"stage={stage}\nminutes={limit}", file=out)
+          PY
+  execute:
+    needs: guard
+    runs-on: xcode-27
+    timeout-minutes: ${{ fromJSON(needs.guard.outputs.minutes) }}
+    env:
+      STAGE: ${{ needs.guard.outputs.stage }}
+      JOBS: '3'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rlport
+          persist-credentials: false
+      - name: Read locked revision
+        id: lock
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          lock = json.load(open("rlport/upstream-lock.json"))
+          assert lock["madeira"]["repository"] == "https://github.com/willfaust/Madeira.git"
+          sha = lock["madeira"]["commit"]
+          assert re.fullmatch(r"[0-9a-f]{40}", sha)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f: print("sha=" + sha, file=f)
+          PY
+      - name: Check runner, Xcode and SDK
+        run: |
+          set -euxo pipefail
+          uname -a
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          xcodebuild -version | grep -E '^Xcode 27([.]|$)'
+          xcodebuild -showsdks
+          xcrun --sdk iphoneos --show-sdk-version | grep -E '^27([.]|$)'
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos clang --version
+          df -h .
+          sysctl hw.memsize
+          command -v brew
+          command -v rustup
+          command -v python3
+          if ! xcrun --sdk iphoneos -find metal; then
+            echo "::notice::Metal toolchain absent; will be installed only during an approved build."
+          fi
+      - uses: actions/checkout@v4
+        with:
+          repository: willfaust/Madeira
+          ref: ${{ steps.lock.outputs.sha }}
+          path: madeira
+          persist-credentials: false
+      - name: Verify source pins and run host tests
+        run: |
+          python3 rlport/tools/overlay.py madeira --verify-only
+          cd rlport
+          python3 -m unittest discover -s tests -v
+          cd ../madeira
+          for test in check-build-inputs.py check-ci-component-keys.py check-ffmpeg-source-reuse.py check-ci-llvm-cache.py check-clean-bootstrap.py check-app-link-inputs.py check-runtime-components.py check-control-presets.py; do
+            python3 "tests/host/$test"
+          done
+      - name: Fingerprint upstream build environment
+        id: sdk
+        working-directory: madeira
+        run: bash tools/build/ci-input-key.sh
+      - name: Validate RLPort identity overlay
+        run: |
+          python3 rlport/tools/overlay.py madeira
+          python3 rlport/tools/overlay.py madeira
+          cd madeira
+          git diff --check
+          git diff --stat
+          git restore app/Madeira.xcodeproj/project.pbxproj app/Madeira/Info.plist
+      - name: Prefill cache-key inputs
+        id: key
+        run: |
+          echo "base=rlport-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.sdk.outputs.key }}-${{ steps.sdk.outputs.graphics }}-${{ steps.sdk.outputs.rust }}-${{ hashFiles('rlport/upstream-lock.json', 'rlport/.github/workflows/build.yml') }}" >> "$GITHUB_OUTPUT"
+      - name: Prepare pinned submodules
+        if: inputs.stage != 'preflight'
+        working-directory: madeira
+        run: |
+          case "$STAGE" in
+            fex) paths=(FEX) ;;
+            i386) paths=(wine dxmt) ;;
+            windows) paths=(wine dxmt FEX) ;;
+            dock) paths=(madeira-dock) ;;
+            ipa) paths=(FEX wine dxmt madeira-dock) ;;
+            *) paths=() ;;
+          esac
+          if (( ${#paths[@]} )); then
+            git submodule update --init --recursive -- "${paths[@]}"
+            for path in "${paths[@]}"; do
+              test "$(git -C "$path" rev-parse HEAD)" = "$(git rev-parse HEAD:"$path")"
+              git -C "$path" submodule status --recursive | awk 'substr($0,1,1) != " " {bad=1} END{exit bad}'
+            done
+          fi
+          python3 ../rlport/tools/overlay.py . --verify-only
+          df -h .
+      - id: llvm
+        if: inputs.stage == 'llvm' || inputs.stage == 'windows' || inputs.stage == 'ipa'
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.key.outputs.base }}-llvm
+          fail-on-cache-miss: ${{ inputs.stage != 'llvm' }}
+          path: |
+            madeira/toolchains/llvm-ios-build/.madeira-cache.sha256
+            madeira/toolchains/llvm-ios-build/lib/*.a
+            madeira/toolchains/llvm-ios-build/include
+            madeira/toolchains/llvm-project/llvm/include
+      - id: fex
+        if: inputs.stage == 'fex' || inputs.stage == 'ipa'
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.key.outputs.base }}-fex
+          fail-on-cache-miss: ${{ inputs.stage != 'fex' }}
+          path: |
+            madeira/FEX/build-ios
+            !madeira/FEX/build-ios/**/*.o
+      - id: i386
+        if: inputs.stage == 'i386' || inputs.stage == 'ipa'
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.key.outputs.base }}-i386
+          fail-on-cache-miss: ${{ inputs.stage != 'i386' }}
+          path: madeira/app/Madeira/i386-windows
+      - name: Build LLVM
+        if: inputs.stage == 'llvm' && steps.llvm.outputs.cache-hit != 'true'
+        working-directory: madeira
+        run: |
+          brew install ninja
+          tools/build/build-llvm-ios.sh
+      - name: Save LLVM
+        if: inputs.stage == 'llvm' && steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.key.outputs.base }}-llvm
+          path: |
+            madeira/toolchains/llvm-ios-build/.madeira-cache.sha256
+            madeira/toolchains/llvm-ios-build/lib/*.a
+            madeira/toolchains/llvm-ios-build/include
+            madeira/toolchains/llvm-project/llvm/include
+      - name: Build FEX
+        if: inputs.stage == 'fex' && steps.fex.outputs.cache-hit != 'true'
+        working-directory: madeira
+        run: |
+          brew install ninja
+          tools/build/build-fex-ios.sh
+      - name: Save FEX
+        if: inputs.stage == 'fex' && steps.fex.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.key.outputs.base }}-fex
+          path: |
+            madeira/FEX/build-ios
+            !madeira/FEX/build-ios/**/*.o
+      - name: Build i386 Windows DLLs
+        if: inputs.stage == 'i386' && steps.i386.outputs.cache-hit != 'true'
+        working-directory: madeira
+        run: |
+          brew install meson ninja bison
+          export PATH="$(brew --prefix bison)/bin:$PATH"
+          tools/build/setup-llvm-mingw.sh
+          xcodebuild -downloadComponent MetalToolchain
+          tools/build/build-shader-headers.sh
+          build/wine-i386/build.sh
+      - name: Save i386
+        if: inputs.stage == 'i386' && steps.i386.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.key.outputs.base }}-i386
+          path: madeira/app/Madeira/i386-windows
+      - name: Restore runtime stage cache
+        id: runtime
+        if: contains(fromJSON('["dock","windows","moltenvk","zink","mesa-d3d12","vulkan-pe","kosmickrisp"]'), inputs.stage)
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.key.outputs.base }}-runtime-${{ inputs.stage }}
+          path: madeira/.runtime-cache/${{ inputs.stage }}
+      - name: Build and verify runtime component
+        if: contains(fromJSON('["dock","windows","moltenvk","zink","mesa-d3d12","vulkan-pe","kosmickrisp"]'), inputs.stage)
+        working-directory: madeira
+        env:
+          MADEIRA_RUNTIME_SDK: ${{ steps.sdk.outputs.key }}
+          MADEIRA_RUNTIME_REUSE: '1'
+        run: python3 tools/build/runtime-components.py build "$STAGE"
+      - name: Save runtime cache
+        if: contains(fromJSON('["dock","windows","moltenvk","zink","mesa-d3d12","vulkan-pe","kosmickrisp"]'), inputs.stage) && steps.runtime.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.key.outputs.base }}-runtime-${{ inputs.stage }}
+          path: madeira/.runtime-cache/${{ inputs.stage }}
+      - name: Restore dock for assembly
+        if: inputs.stage == 'ipa'
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.key.outputs.base }}-runtime-dock
+          path: madeira/.runtime-cache/dock
+          fail-on-cache-miss: true
+      - name: Restore windows for assembly
+        if: inputs.stage == 'ipa'
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.key.outputs.base }}-runtime-windows
+          path: madeira/.runtime-cache/windows
+          fail-on-cache-miss: true
+      - name: Restore moltenvk for assembly
+        if: inputs.stage == 'ipa'
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.key.outputs.base }}-runtime-moltenvk
+          path: madeira/.runtime-cache/moltenvk
+          fail-on-cache-miss: true
+      - name: Restore zink for assembly
+        if: inputs.stage == 'ipa'
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.key.outputs.base }}-runtime-zink
+          path: madeira/.runtime-cache/zink
+          fail-on-cache-miss: true
+      - name: Restore mesa-d3d12 for assembly
+        if: inputs.stage == 'ipa'
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.key.outputs.base }}-runtime-mesa-d3d12
+          path: madeira/.runtime-cache/mesa-d3d12
+          fail-on-cache-miss: true
+      - name: Restore vulkan-pe for assembly
+        if: inputs.stage == 'ipa'
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.key.outputs.base }}-runtime-vulkan-pe
+          path: madeira/.runtime-cache/vulkan-pe
+          fail-on-cache-miss: true
+      - name: Restore kosmickrisp for assembly
+        if: inputs.stage == 'ipa'
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.key.outputs.base }}-runtime-kosmickrisp
+          path: madeira/.runtime-cache/kosmickrisp
+          fail-on-cache-miss: true
+      - name: Apply identity and run upstream build
+        if: inputs.stage == 'ipa'
+        working-directory: madeira
+        env:
+          MADEIRA_RUNTIME_SDK: ${{ steps.sdk.outputs.key }}
+          MADEIRA_RUNTIME_REUSE: '1'
+        run: |
+          python3 ../rlport/tools/overlay.py . --require-checkout
+          tools/build-ipa.sh
+      - name: Validate and checksum
+        if: inputs.stage == 'ipa'
+        run: |
+          mkdir -p rlport/dist
+          cp madeira/dist/Madeira.ipa rlport/dist/RLPort-0.0.1.ipa
+          python3 madeira/tools/build/runtime-components.py ipa madeira/dist/Madeira.ipa
+          python3 rlport/tools/verify_ipa.py rlport/dist/RLPort-0.0.1.ipa --sha256 rlport/dist/RLPort-0.0.1.sha256
+      - name: Publish verified device packaging
+        if: inputs.stage == 'ipa'
+        uses: actions/upload-artifact@v4
+        with:
+          name: RLPort-0.0.1-ipa
+          path: |
+            rlport/dist/RLPort-0.0.1.ipa
+            rlport/dist/RLPort-0.0.1.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1

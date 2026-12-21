@@ -1,0 +1,20 @@
+{
+  "madeira": {
+    "repository": "https://github.com/willfaust/Madeira.git",
+    "commit": "fbad430410b4075192166172447c859714726de9"
+  },
+  "submodules": {
+    "FEX": {"repository": "https://github.com/willfaust/FEX.git", "commit": "1dc6ed4932bd231df1c53dd7b8043ffdee0ac34a"},
+    "wine": {"repository": "https://github.com/willfaust/wine.git", "commit": "ddf92babc5ba71f4586cc4713f5a8eb39f63d39b"},
+    "dxmt": {"repository": "https://github.com/willfaust/dxmt.git", "commit": "3d62913b75fb8b21ad6494f9d9f9853b19d9a014"},
+    "madeira-dock": {"repository": "https://github.com/willfaust/madeira-dock.git", "commit": "67780ba92e60dbfac4fe80eaf2ce34b9ea1a1c60"}
+  },
+  "app": {
+    "display_name": "RLPort",
+    "bundle_identifier": "com.jvs.rlport",
+    "marketing_version": "0.0.1",
+    "build_number": "1",
+    "target": "iPhone 16 Pro Max",
+    "arch": "arm64"
+  }
+}
