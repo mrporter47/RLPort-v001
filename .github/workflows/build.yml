@@ -27,6 +27,7 @@ on:
         options:
           - macos-26
           - xcode-27
+          - macos-15
       budget_verified:
         description: "Quota du compte et stockage vérifiés; blocage des dépenses activé"
         type: boolean
@@ -62,8 +63,10 @@ jobs:
           import os
           stage = os.environ["STAGE"]
           runner = os.environ["MACOS_RUNNER"]
-          if runner not in {"macos-26", "xcode-27"}:
-              raise SystemExit("Only the two standard ARM64 runners are allowed")
+          if runner not in {"macos-26", "xcode-27", "macos-15"}:
+              raise SystemExit("Only standard ARM64 runners are allowed")
+          if runner == "macos-15" and stage != "preflight":
+              raise SystemExit("macos-15 is experimental; validate its preflight before enabling builds")
           limit = int(os.environ["MINUTES"])
           stages = {"preflight", "llvm", "fex", "i386", "dock", "windows", "moltenvk", "zink", "mesa-d3d12", "vulkan-pe", "kosmickrisp", "ipa"}
           if stage not in stages or not (1 <= limit <= (10 if stage == "preflight" else 180)):
@@ -112,6 +115,13 @@ jobs:
               echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
               xcodebuild -version | grep -E '^Xcode 26\.6(\.0)?$'
               xcrun --sdk iphoneos --show-sdk-version | grep -E '^26\.5(\.0)?$'
+              ;;
+            macos-15)
+              export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+              test -d "$DEVELOPER_DIR"
+              echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+              xcodebuild -version | grep -E '^Xcode 26\.3(\.0)?$'
+              xcrun --sdk iphoneos --show-sdk-version | grep -E '^26\.2(\.0)?$'
               ;;
             xcode-27)
               xcodebuild -version | grep -E '^Xcode 27([.]|$)'

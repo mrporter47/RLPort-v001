@@ -19,6 +19,12 @@
 - [Documentation de build épinglée](https://github.com/willfaust/Madeira/blob/fbad430410b4075192166172447c859714726de9/docs/BUILDING.md) : LLVM iOS a été compilé avec Xcode 26.6 et le target Debug de l'application a été lié avec Xcode 26.6 / SDK iOS 26.5. [ntdll-unix](https://github.com/willfaust/Madeira/blob/fbad430410b4075192166172447c859714726de9/build/ntdll-unix/build.sh) détecte le champ rusage optionnel ; [test rusage](https://github.com/willfaust/Madeira/blob/fbad430410b4075192166172447c859714726de9/tests/host/check-rusage-sdk.py) teste les deux dispositions. Le script [générateur de shaders](https://github.com/willfaust/Madeira/blob/fbad430410b4075192166172447c859714726de9/tools/build/build-shader-headers.sh) adapte conditionnellement la signature Metal modifiée avec Xcode 27. Le SDK 27 n'est donc pas strictement requis pour toutes les étapes. Ce n'est pas une validation d'une construction complète de Madeira sur le runner GitHub, ni de l'exécution sous iOS.
 - Le workflow propose désormais uniquement `macos-26` (défaut) et `xcode-27` (choix manuel). Il sélectionne explicitement Xcode 26.6 sur macos-26, vérifie les versions de SDK et l'architecture puis journalise l'image. Les caches sont séparés. Aucun changement automatique de runner, aucun nouveau déclenchement, aucune compilation.
 
+## Alternative de secours — 21 décembre 2026
+
+- Le [préflight n°2](https://github.com/mrporter47/RLPort-v001/actions/runs/50910146156) a passé la garde Ubuntu mais reste en attente du runner macos-26 au moment du diagnostic. Budget Actions vérifié dans le compte : 0 USD supplémentaire bloqué, 12 USD de calcul inclus, 0,5 Go de stockage inclus.
+- [Image macos-15 ARM64](https://github.com/actions/runner-images/blob/main/images/macos/macos-15-arm64-Readme.md) : Xcode 26.3 / SDK iOS 26.2 disponibles, Xcode 16.4 est le défaut de l'image. La sélection explicite évite d'utiliser ce dernier. La garde limite ce troisième runner au préflight expérimental ; aucun composant ne sera compilé dessus sans validation préalable. Aucune relance automatique ni run concurrent demandé.
+- La [release officielle Madeira v0.2.0](https://github.com/willfaust/Madeira/releases/tag/v0.2.0) est une véritable IPA upstream, mais le tag pointe sur `5fda6a0e9543e5de1df010aff35748ab913fd0d9` (40 commits avant le verrou RLPort). Aucun artefact exact du commit verrouillé n'a été trouvé dans la liste des artefacts upstream consultée. L'IPA publique n'est ni RLPort, ni une preuve de fonctionnement de Rocket League ; ne pas la renommer pour simuler une compilation de RLPort.
+
 ## Jalons
 
 | Jalon | État |
@@ -34,4 +40,4 @@
 | Rocket League jouable | Non |
 | Performances mesurées/optimisées | Non |
 
-Le prochain jalon est un préflight manuel sur macos-26, uniquement après autorisation et vérification actualisée du quota et du blocage des dépenses. Aucune dépense ou tentative de compilation lourde n'est autorisée par cette documentation.
+Le prochain jalon est de vérifier le résultat du préflight macos-26 déjà déclenché. Si le runner échoue, le préflight expérimental macos-15 est une option manuelle, sans lancement concurrent ni relance automatique. Aucune dépense ou tentative de compilation lourde n'est autorisée par cette documentation.
