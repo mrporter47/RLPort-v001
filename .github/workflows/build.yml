@@ -20,6 +20,13 @@ on:
           - vulkan-pe
           - kosmickrisp
           - ipa
+      macos_runner:
+        description: "Runner ARM64 standard (aucun runner payant supplémentaire)"
+        type: choice
+        default: macos-26
+        options:
+          - macos-26
+          - xcode-27
       budget_verified:
         description: "Quota du compte et stockage vérifiés; blocage des dépenses activé"
         type: boolean
@@ -42,29 +49,35 @@ jobs:
     outputs:
       stage: ${{ steps.gate.outputs.stage }}
       minutes: ${{ steps.gate.outputs.minutes }}
+      runner: ${{ steps.gate.outputs.runner }}
     steps:
       - id: gate
         env:
           STAGE: ${{ inputs.stage }}
           MINUTES: ${{ inputs.minutes }}
+          MACOS_RUNNER: ${{ inputs.macos_runner }}
         shell: bash
         run: |
           python3 - <<'PY'
           import os
           stage = os.environ["STAGE"]
+          runner = os.environ["MACOS_RUNNER"]
+          if runner not in {"macos-26", "xcode-27"}:
+              raise SystemExit("Only the two standard ARM64 runners are allowed")
           limit = int(os.environ["MINUTES"])
           stages = {"preflight", "llvm", "fex", "i386", "dock", "windows", "moltenvk", "zink", "mesa-d3d12", "vulkan-pe", "kosmickrisp", "ipa"}
           if stage not in stages or not (1 <= limit <= (10 if stage == "preflight" else 180)):
               raise SystemExit("Invalid stage or time limit; preflight <= 10, other stages <= 180 minutes")
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              print(f"stage={stage}\nminutes={limit}", file=out)
+              print(f"stage={stage}\nminutes={limit}\nrunner={runner}", file=out)
           PY
   execute:
     needs: guard
-    runs-on: xcode-27
+    runs-on: ${{ needs.guard.outputs.runner }}
     timeout-minutes: ${{ fromJSON(needs.guard.outputs.minutes) }}
     env:
       STAGE: ${{ needs.guard.outputs.stage }}
+      MACOS_RUNNER: ${{ needs.guard.outputs.runner }}
       JOBS: '3'
       HOMEBREW_NO_AUTO_UPDATE: '1'
     defaults:
@@ -91,10 +104,24 @@ jobs:
           set -euxo pipefail
           uname -a
           test "$(uname -m)" = arm64
+          printf 'Runner label: %s\nImageOS: %s\nImageVersion: %s\n' "$MACOS_RUNNER" "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          case "$MACOS_RUNNER" in
+            macos-26)
+              export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+              test -d "$DEVELOPER_DIR"
+              echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+              xcodebuild -version | grep -E '^Xcode 26\.6(\.0)?$'
+              xcrun --sdk iphoneos --show-sdk-version | grep -E '^26\.5(\.0)?$'
+              ;;
+            xcode-27)
+              xcodebuild -version | grep -E '^Xcode 27([.]|$)'
+              xcrun --sdk iphoneos --show-sdk-version | grep -E '^27([.]|$)'
+              ;;
+            *) exit 1 ;;
+          esac
+          xcode-select -p
           xcodebuild -version
-          xcodebuild -version | grep -E '^Xcode 27([.]|$)'
           xcodebuild -showsdks
-          xcrun --sdk iphoneos --show-sdk-version | grep -E '^27([.]|$)'
           xcrun --sdk iphoneos --show-sdk-path
           xcrun --sdk iphoneos clang --version
           df -h .
@@ -117,7 +144,7 @@ jobs:
           cd rlport
           python3 -m unittest discover -s tests -v
           cd ../madeira
-          for test in check-build-inputs.py check-ci-component-keys.py check-ffmpeg-source-reuse.py check-ci-llvm-cache.py check-clean-bootstrap.py check-app-link-inputs.py check-runtime-components.py check-control-presets.py; do
+          for test in check-build-inputs.py check-ci-component-keys.py check-ffmpeg-source-reuse.py check-ci-llvm-cache.py check-clean-bootstrap.py check-app-link-inputs.py check-runtime-components.py check-control-presets.py check-rusage-sdk.py; do
             python3 "tests/host/$test"
           done
       - name: Fingerprint upstream build environment
@@ -135,7 +162,7 @@ jobs:
       - name: Prefill cache-key inputs
         id: key
         run: |
-          echo "base=rlport-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.sdk.outputs.key }}-${{ steps.sdk.outputs.graphics }}-${{ steps.sdk.outputs.rust }}-${{ hashFiles('rlport/upstream-lock.json', 'rlport/.github/workflows/build.yml') }}" >> "$GITHUB_OUTPUT"
+          echo "base=rlport-v2-${{ needs.guard.outputs.runner }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.sdk.outputs.key }}-${{ steps.sdk.outputs.graphics }}-${{ steps.sdk.outputs.rust }}-${{ hashFiles('rlport/upstream-lock.json', 'rlport/.github/workflows/build.yml') }}" >> "$GITHUB_OUTPUT"
       - name: Prepare pinned submodules
         if: inputs.stage != 'preflight'
         working-directory: madeira
