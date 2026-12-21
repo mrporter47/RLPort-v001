@@ -25,6 +25,13 @@
 - [Image macos-15 ARM64](https://github.com/actions/runner-images/blob/main/images/macos/macos-15-arm64-Readme.md) : Xcode 26.3 / SDK iOS 26.2 disponibles, Xcode 16.4 est le défaut de l'image. La sélection explicite évite d'utiliser ce dernier. La garde limite ce troisième runner au préflight expérimental ; aucun composant ne sera compilé dessus sans validation préalable. Aucune relance automatique ni run concurrent demandé.
 - La [release officielle Madeira v0.2.0](https://github.com/willfaust/Madeira/releases/tag/v0.2.0) est une véritable IPA upstream, mais le tag pointe sur `5fda6a0e9543e5de1df010aff35748ab913fd0d9` (40 commits avant le verrou RLPort). Aucun artefact exact du commit verrouillé n'a été trouvé dans la liste des artefacts upstream consultée. L'IPA publique n'est ni RLPort, ni une preuve de fonctionnement de Rocket League ; ne pas la renommer pour simuler une compilation de RLPort.
 
+## Compilation croisée Intel — 21 décembre 2026
+
+- Les trois exécutions ARM64 ont passé la garde Ubuntu mais n'ont pas exécuté leurs étapes macOS. La n°2 a été annulée après 13 minutes d'attente ; GitHub a indiqué des contraintes de capacité. [N°3](https://github.com/mrporter47/RLPort-v001/actions/runs/50912811940) a également échoué avant le démarrage du job macOS.
+- [Image standard Intel macos-26](https://github.com/actions/runner-images/blob/main/images/macos/macos-26-Readme.md) : Xcode 26.6 / SDK iOS 26.5 disponibles. Le compilateur Apple peut produire du Mach-O iOS ARM64 depuis un hôte x86_64. Le workflow le vérifie en compilant un objet de test et en vérifiant architecture et plateforme.
+- [FEX upstream](https://github.com/willfaust/Madeira/blob/fbad430410b4075192166172447c859714726de9/tools/build/build-fex-ios.sh) configure CMake pour iOS, processeur arm64, architecture arm64 et sans tests ni thunks hôte. [LLVM upstream](https://github.com/willfaust/Madeira/blob/fbad430410b4075192166172447c859714726de9/tools/build/build-llvm-ios.sh) sépare llvm-tblgen natif et bibliothèques iOS ARM64. Ce sont des candidats crédibles pour compilation croisée, pas encore validés sur Intel. Les sept archives FEX doivent être ARM64 avant sauvegarde.
+- Wine utilise une configuration et des outils hôte, dont la compatibilité Intel doit être auditée avant de poursuivre vers le runtime et l'IPA. Les étapes autres que preflight, fex et llvm sont refusées sur Intel. Aucun changement des pins, aucune suppression de composant, aucun usage de binaire BCD ou de runner large payant.
+
 ## Jalons
 
 | Jalon | État |
@@ -40,4 +47,4 @@
 | Rocket League jouable | Non |
 | Performances mesurées/optimisées | Non |
 
-Le prochain jalon est de vérifier le résultat du préflight macos-26 déjà déclenché. Si le runner échoue, le préflight expérimental macos-15 est une option manuelle, sans lancement concurrent ni relance automatique. Aucune dépense ou tentative de compilation lourde n'est autorisée par cette documentation.
+Le prochain jalon est de valider la compilation croisée Intel et ses archives FEX, puis poursuivre les autres composants uniquement sur des environnements validés. Ne pas relancer les trois tentatives ARM64 identiques en boucle. Aucune dépense ou tentative de compilation lourde n'est autorisée par cette documentation.

@@ -21,13 +21,14 @@ on:
           - kosmickrisp
           - ipa
       macos_runner:
-        description: "Runner ARM64 standard (aucun runner payant supplémentaire)"
+        description: "Runner macOS standard, cible iOS ARM64 (sans runner large payant)"
         type: choice
         default: macos-26
         options:
           - macos-26
           - xcode-27
           - macos-15
+          - macos-26-intel
       budget_verified:
         description: "Quota du compte et stockage vérifiés; blocage des dépenses activé"
         type: boolean
@@ -63,8 +64,10 @@ jobs:
           import os
           stage = os.environ["STAGE"]
           runner = os.environ["MACOS_RUNNER"]
-          if runner not in {"macos-26", "xcode-27", "macos-15"}:
-              raise SystemExit("Only standard ARM64 runners are allowed")
+          if runner not in {"macos-26", "xcode-27", "macos-15", "macos-26-intel"}:
+              raise SystemExit("Only standard macOS runners are allowed")
+          if runner == "macos-26-intel" and stage not in {"preflight", "fex", "llvm"}:
+              raise SystemExit("Intel cross-build experimental: host-sensitive Wine/DXMT stages require validation")
           if runner == "macos-15" and stage != "preflight":
               raise SystemExit("macos-15 is experimental; validate its preflight before enabling builds")
           limit = int(os.environ["MINUTES"])
@@ -106,10 +109,14 @@ jobs:
         run: |
           set -euxo pipefail
           uname -a
-          test "$(uname -m)" = arm64
+          if [[ "$MACOS_RUNNER" == macos-26-intel ]]; then
+            test "$(uname -m)" = x86_64
+          else
+            test "$(uname -m)" = arm64
+          fi
           printf 'Runner label: %s\nImageOS: %s\nImageVersion: %s\n' "$MACOS_RUNNER" "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
           case "$MACOS_RUNNER" in
-            macos-26)
+            macos-26|macos-26-intel)
               export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
               test -d "$DEVELOPER_DIR"
               echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
@@ -142,6 +149,31 @@ jobs:
           if ! xcrun --sdk iphoneos -find metal; then
             echo "::notice::Metal toolchain absent; will be installed only during an approved build."
           fi
+      - name: Verify actual iOS device cross-compilation
+        run: |
+          set -euxo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          printf 'int rlport_arch_probe(void) { return 1; }\n' > "$tmp/probe.c"
+          xcrun --sdk iphoneos clang -target arm64-apple-ios18.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -c "$tmp/probe.c" -o "$tmp/probe.o"
+          test "$(xcrun lipo -archs "$tmp/probe.o")" = arm64
+          python3 - "$tmp/probe.o" <<'PY'
+          import pathlib, struct, sys
+          raw = pathlib.Path(sys.argv[1]).read_bytes()
+          magic, cpu, subtype, kind, ncmds, sizeofcmds, flags, reserved = struct.unpack_from("<8I", raw)
+          assert (magic, cpu, kind) == (0xfeedfacf, 0x0100000c, 1), "Expected ARM64 Mach-O object"
+          pos = 32
+          platforms = []
+          for _ in range(ncmds):
+              cmd, size = struct.unpack_from("<2I", raw, pos)
+              assert size >= 8 and pos + size <= 32 + sizeofcmds
+              if cmd == 0x32:
+                  assert size >= 24
+                  platforms.append(struct.unpack_from("<I", raw, pos + 8)[0])
+              pos += size
+          assert platforms == [2], f"Expected iOS device platform, found {platforms}"
+          print("Verified Mach-O ARM64 iOS device object")
+          PY
       - uses: actions/checkout@v4
         with:
           repository: willfaust/Madeira
@@ -243,6 +275,25 @@ jobs:
         run: |
           brew install ninja
           tools/build/build-fex-ios.sh
+      - name: Verify native FEX archive architectures
+        if: inputs.stage == 'fex'
+        working-directory: madeira
+        run: |
+          set -euxo pipefail
+          archives=(
+            FEXCore/Source/libFEXCore.a
+            FEXCore/Source/libFEXCore_Base.a
+            FEXCore/Source/libJemallocLibs.a
+            External/fmt/libfmt.a
+            External/cephes/libcephes_128bit.a
+            External/SoftFloat-3e/libsoftfloat_3e.a
+            External/xxhash/cmake_unofficial/libxxhash.a
+          )
+          for archive in "${archives[@]}"; do
+            path="FEX/build-ios/$archive"
+            test -s "$path"
+            test "$(xcrun lipo -archs "$path")" = arm64
+          done
       - name: Save FEX
         if: inputs.stage == 'fex' && steps.fex.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
