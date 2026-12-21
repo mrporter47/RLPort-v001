@@ -204,7 +204,16 @@ jobs:
       - name: Prefill cache-key inputs
         id: key
         run: |
-          echo "base=rlport-v2-${{ needs.guard.outputs.runner }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.sdk.outputs.key }}-${{ steps.sdk.outputs.graphics }}-${{ steps.sdk.outputs.rust }}-${{ hashFiles('rlport/upstream-lock.json', 'rlport/.github/workflows/build.yml') }}" >> "$GITHUB_OUTPUT"
+          # Cache format v2: preserve the exact namespace used by successful run #4
+          # and in-flight run #5. Only change the epoch when build inputs/recipes
+          # or cache layout change, not for workflow scheduling/diagnostic edits.
+          lock_blob="$(git -C rlport hash-object upstream-lock.json)"
+          if [[ "$lock_blob" == db330bb170adb13035c8fa85251d9a8c0fa71b1c ]]; then
+            fingerprint=6ca32306a905b50a170cd72ed361cb0638142afecb43466aaebbd9e3bd275b32
+          else
+            fingerprint="$(shasum -a 256 rlport/upstream-lock.json | awk '{print $1}')"
+          fi
+          echo "base=rlport-v2-${{ needs.guard.outputs.runner }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.sdk.outputs.key }}-${{ steps.sdk.outputs.graphics }}-${{ steps.sdk.outputs.rust }}-${fingerprint}" >> "$GITHUB_OUTPUT"
       - name: Prepare pinned submodules
         if: inputs.stage != 'preflight'
         working-directory: madeira
@@ -259,6 +268,20 @@ jobs:
         run: |
           brew install ninja
           tools/build/build-llvm-ios.sh
+      - name: Verify LLVM archives and checksum
+        if: inputs.stage == 'llvm' || inputs.stage == 'windows' || inputs.stage == 'ipa'
+        working-directory: madeira/toolchains/llvm-ios-build
+        run: |
+          set -euxo pipefail
+          test -s .madeira-cache.sha256
+          test -s lib/libLLVMCore.a
+          test -s lib/libLLVMSupport.a
+          test -s include/llvm/Config/llvm-config.h
+          test -s ../llvm-project/llvm/include/llvm/IR/Module.h
+          shasum -a 256 -c .madeira-cache.sha256
+          for archive in lib/libLLVM*.a; do
+            test "$(xcrun lipo -archs "$archive")" = arm64
+          done
       - name: Save LLVM
         if: inputs.stage == 'llvm' && steps.llvm.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -276,7 +299,7 @@ jobs:
           brew install ninja
           tools/build/build-fex-ios.sh
       - name: Verify native FEX archive architectures
-        if: inputs.stage == 'fex'
+        if: inputs.stage == 'fex' || inputs.stage == 'ipa'
         working-directory: madeira
         run: |
           set -euxo pipefail
