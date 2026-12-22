@@ -9,6 +9,8 @@ on:
         default: preflight
         options:
           - preflight
+          - linux-preflight
+          - linux-engine
           - llvm
           - fex
           - i386
@@ -66,19 +68,22 @@ jobs:
           runner = os.environ["MACOS_RUNNER"]
           if runner not in {"macos-26", "xcode-27", "macos-15", "macos-26-intel"}:
               raise SystemExit("Only standard macOS runners are allowed")
-          if runner == "macos-26-intel" and stage not in {"preflight", "fex", "llvm", "windows"}:
+          if runner == "macos-26-intel" and stage not in {"preflight", "fex", "llvm", "windows", "linux-preflight", "linux-engine"}:
               raise SystemExit("Intel cross-build experimental: remaining runtime and IPA stages require validation")
+          if stage in {"linux-preflight", "linux-engine"} and runner != "macos-26-intel":
+              raise SystemExit("Wine Linux source trial requires macos-26-intel")
           if runner == "macos-15" and stage != "preflight":
               raise SystemExit("macos-15 is experimental; validate its preflight before enabling builds")
           limit = int(os.environ["MINUTES"])
-          stages = {"preflight", "llvm", "fex", "i386", "dock", "windows", "moltenvk", "zink", "mesa-d3d12", "vulkan-pe", "kosmickrisp", "ipa"}
-          if stage not in stages or not (1 <= limit <= (10 if stage == "preflight" else 180)):
+          stages = {"linux-preflight", "linux-engine", "preflight", "llvm", "fex", "i386", "dock", "windows", "moltenvk", "zink", "mesa-d3d12", "vulkan-pe", "kosmickrisp", "ipa"}
+          if stage not in stages or not (1 <= limit <= (10 if stage in {"preflight", "linux-preflight"} else 180)):
               raise SystemExit("Invalid stage or time limit; preflight <= 10, other stages <= 180 minutes")
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print(f"stage={stage}\nminutes={limit}\nrunner={runner}", file=out)
           PY
   execute:
     needs: guard
+    if: inputs.stage != 'linux-preflight' && inputs.stage != 'linux-engine'
     runs-on: ${{ needs.guard.outputs.runner }}
     timeout-minutes: ${{ fromJSON(needs.guard.outputs.minutes) }}
     env:
@@ -459,3 +464,132 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
+
+  linux_engine:
+    needs: guard
+    if: inputs.stage == 'linux-preflight' || inputs.stage == 'linux-engine'
+    runs-on: ${{ needs.guard.outputs.runner }}
+    timeout-minutes: ${{ fromJSON(needs.guard.outputs.minutes) }}
+    env:
+      JOBS: '3'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rlport
+          persist-credentials: false
+      - name: Read Wine Linux source lock
+        id: linux_lock
+        run: |
+          python3 - <<'PY'
+          import os, json, re
+          lock = json.load(open("rlport/wine-linux-lock.json"))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              for key, repo in [("madeira_linux", "User-8753102/madeira-linux"), ("voile_lkd", "Zagrios/voile-lkd")]:
+                  assert lock[key]["repository"] == repo
+                  sha = lock[key]["commit"]
+                  assert re.fullmatch(r"[0-9a-f]{40}", sha)
+                  print(key + "=" + sha, file=f)
+          PY
+      - name: Check Intel runner and ARM64 iOS SDK
+        id: linux_sdk
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          xcodebuild -version | grep -E '^Xcode 26\.6(\.0)?$'
+          xcrun --sdk iphoneos --show-sdk-version | grep -E '^26\.5(\.0)?$'
+          printf 'int probe(void) { return 1; }\n' > /tmp/rlport-linux-probe.c
+          xcrun --sdk iphoneos clang -target arm64-apple-ios17.4 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -c /tmp/rlport-linux-probe.c -o /tmp/rlport-linux-probe.o
+          test "$(xcrun lipo -archs /tmp/rlport-linux-probe.o)" = arm64
+          key="$( (xcodebuild -version; xcrun --sdk iphoneos --show-sdk-build-version; xcrun --sdk iphoneos clang --version; uname -sm) | shasum -a 256 | cut -d ' ' -f 1)"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          df -h .
+      - uses: actions/checkout@v4
+        with:
+          repository: User-8753102/madeira-linux
+          ref: ${{ steps.linux_lock.outputs.madeira_linux }}
+          path: madeira-linux
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Zagrios/voile-lkd
+          ref: ${{ steps.linux_lock.outputs.voile_lkd }}
+          path: voile
+          persist-credentials: false
+      - name: Prepare pinned Wine Linux sources
+        run: bash rlport/tools/build-wine-linux.sh prepare
+      - name: Check build tools
+        if: inputs.stage == 'linux-engine'
+        run: |
+          command -v cmake || brew install cmake
+          command -v ninja || brew install ninja
+      - uses: actions/cache/restore@v4
+        id: linux_fex
+        if: inputs.stage == 'linux-engine'
+        with:
+          path: |
+            linux-build/fex-ios
+            !linux-build/fex-ios/**/*.o
+          key: rlport-linux-v1-${{ steps.linux_sdk.outputs.key }}-${{ hashFiles('rlport/wine-linux-lock.json', 'rlport/tools/build-wine-linux.sh') }}-fex
+      - name: Build Linux fex
+        if: inputs.stage == 'linux-engine' && steps.linux_fex.outputs.cache-hit != 'true'
+        run: bash rlport/tools/build-wine-linux.sh fex
+      - name: Verify Linux fex ARM64 archives
+        if: inputs.stage == 'linux-engine'
+        run: bash rlport/tools/build-wine-linux.sh verify-fex
+      - uses: actions/cache/save@v4
+        if: inputs.stage == 'linux-engine' && steps.linux_fex.outputs.cache-hit != 'true'
+        with:
+          path: |
+            linux-build/fex-ios
+            !linux-build/fex-ios/**/*.o
+          key: rlport-linux-v1-${{ steps.linux_sdk.outputs.key }}-${{ hashFiles('rlport/wine-linux-lock.json', 'rlport/tools/build-wine-linux.sh') }}-fex
+      - uses: actions/cache/restore@v4
+        id: linux_lkd
+        if: inputs.stage == 'linux-engine'
+        with:
+          path: |
+            linux-build/lkd-ios
+            !linux-build/lkd-ios/**/*.o
+          key: rlport-linux-v1-${{ steps.linux_sdk.outputs.key }}-${{ hashFiles('rlport/wine-linux-lock.json', 'rlport/tools/build-wine-linux.sh') }}-lkd
+      - name: Build Linux lkd
+        if: inputs.stage == 'linux-engine' && steps.linux_lkd.outputs.cache-hit != 'true'
+        run: bash rlport/tools/build-wine-linux.sh lkd
+      - name: Verify Linux lkd ARM64 archives
+        if: inputs.stage == 'linux-engine'
+        run: bash rlport/tools/build-wine-linux.sh verify-lkd
+      - uses: actions/cache/save@v4
+        if: inputs.stage == 'linux-engine' && steps.linux_lkd.outputs.cache-hit != 'true'
+        with:
+          path: |
+            linux-build/lkd-ios
+            !linux-build/lkd-ios/**/*.o
+          key: rlport-linux-v1-${{ steps.linux_sdk.outputs.key }}-${{ hashFiles('rlport/wine-linux-lock.json', 'rlport/tools/build-wine-linux.sh') }}-lkd
+      - uses: actions/cache/restore@v4
+        id: linux_bridge
+        if: inputs.stage == 'linux-engine'
+        with:
+          path: |
+            linux-build/fexdarwin-ios
+            !linux-build/fexdarwin-ios/**/*.o
+          key: rlport-linux-v1-${{ steps.linux_sdk.outputs.key }}-${{ hashFiles('rlport/wine-linux-lock.json', 'rlport/tools/build-wine-linux.sh') }}-bridge
+      - name: Build Linux bridge
+        if: inputs.stage == 'linux-engine' && steps.linux_bridge.outputs.cache-hit != 'true'
+        run: bash rlport/tools/build-wine-linux.sh bridge
+      - name: Verify Linux bridge ARM64 archives
+        if: inputs.stage == 'linux-engine'
+        run: bash rlport/tools/build-wine-linux.sh verify-bridge
+      - uses: actions/cache/save@v4
+        if: inputs.stage == 'linux-engine' && steps.linux_bridge.outputs.cache-hit != 'true'
+        with:
+          path: |
+            linux-build/fexdarwin-ios
+            !linux-build/fexdarwin-ios/**/*.o
+          key: rlport-linux-v1-${{ steps.linux_sdk.outputs.key }}-${{ hashFiles('rlport/wine-linux-lock.json', 'rlport/tools/build-wine-linux.sh') }}-bridge
+      - name: Record scope
+        run: |
+          echo 'Wine Linux source preparation / core archives only. Renderer, ObeliskCore, guest runtime and final IPA not validated.' >> "$GITHUB_STEP_SUMMARY"
