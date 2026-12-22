@@ -1,0 +1,27 @@
+{
+  "upstream": "MrBouza/bcd-games",
+  "commit": "14952bb1a83d10d1e9853070aa4fe62d3d8b24e3",
+  "files": {
+    "app/Madeira/ObeliskLinuxBCD.swift": {
+      "before": "fea017513d959a6a19ca96999de80c5342eef583e827c0ebf85ce0e68ea59957",
+      "after": "f6776d0b121c44084d3d62f6f34909f06307c8cc906bb8172d7b8fc7964acb8f"
+    },
+    "app/Madeira/BCDLiveFrontEnd.swift": {
+      "before": "5f110be91fedaee5416ca6cfcb90cddec469d40c63c258261089e94b1f4344f5",
+      "after": "07a37cefc91b853dd3eb0f8fed248db26f04d5623638fa038748b28d2a15408e"
+    },
+    "app/Madeira/ContentView.swift": {
+      "before": "65c89362204c5a9eb18926792b9fcdd9e8cb4209d6548bb05d03aa7d2f22689d",
+      "after": "09c8ea3772a2f842cd8ed9ed7bbc36c7dff36bbbfdde88309ebbdee8d8fa3aab"
+    },
+    "app/Madeira/Info.plist": {
+      "before": "e083e4d04af39ff61e3be530d13bf1cf5b94fdf6ce07a23661840445061f5321",
+      "after": "294e1d78c58c7965bac2b261e83e1b46f258c471a496a289d9a7136727d736c1"
+    }
+  },
+  "icons": {
+    "AppIcon-Dark-1024.png": "406a4c21a579731377a4a51a175b8c9cffcca3ccb5b8b3a14b42d0fe02f84b24",
+    "AppIcon-1024.png": "a55bd6fa5d52b4b0dee9f53a0759c752ac59d4c0aa28f29cf339dec3b88431fa",
+    "AppIcon-Tinted-1024.png": "886e4f9c818217f3a78512598e80b240c9b44481ed3489852791f694ef7e46f3"
+  }
+}

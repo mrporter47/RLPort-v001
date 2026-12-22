@@ -1,0 +1,55 @@
+name: RLPort 0.0.2 — preflight Xcode
+on:
+  push:
+    branches: [rlport-v002]
+    paths:
+      - rlport-v002/**
+      - .github/workflows/rlport-v002-preflight.yml
+permissions:
+  contents: read
+concurrency:
+  group: rlport-v002-preflight
+  cancel-in-progress: false
+jobs:
+  source-preflight:
+    if: github.repository == 'mrporter47/RLPort-v001' && !github.event.repository.private
+    runs-on: xcode-27
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check SDK and host
+        run: |
+          set -euo pipefail
+          uname -m
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun swiftc --version
+          test "$(uname -m)" = arm64
+      - uses: actions/checkout@v4
+        with:
+          repository: MrBouza/bcd-games
+          ref: 14952bb1a83d10d1e9853070aa4fe62d3d8b24e3
+          path: upstream
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /app/Madeira/ObeliskLinuxBCD.swift
+            /app/Madeira/BCDLiveFrontEnd.swift
+            /app/Madeira/ContentView.swift
+            /app/Madeira/Info.plist
+            /app/Madeira/Assets.xcassets/AppIcon.appiconset/Contents.json
+            /app/Madeira.xcodeproj/project.pbxproj
+      - name: Apply and check RLPort sources
+        run: |
+          python3 rlport-v002/apply_rlport.py upstream
+          python3 rlport-v002/test_source.py upstream
+      - name: Swift syntax validation (not linking or type-checking)
+        run: |
+          set -euo pipefail
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          for file in ObeliskLinuxBCD BCDLiveFrontEnd ContentView; do
+            xcrun --sdk iphoneos swiftc -frontend -parse -sdk "$sdk" -target arm64-apple-ios18.0 "upstream/app/Madeira/$file.swift"
+          done
+          echo 'Swift syntax validation passed; app archive not produced.'

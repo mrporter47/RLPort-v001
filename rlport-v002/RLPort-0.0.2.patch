@@ -1,0 +1,336 @@
+--- a/app/Madeira/ObeliskLinuxBCD.swift
++++ b/app/Madeira/ObeliskLinuxBCD.swift
+@@ -81,6 +81,25 @@
+     private var logURL: URL?
+     private var timer: Timer?
+     private var gameKey: String?
++    // RLPort modification, 2026-12-22: use the actual Epic identity.
++    var isRLPortRocketLeague: Bool { mode == .game && gameKey == "Sugar" }
++    @Published private(set) var rlportThermal = ProcessInfo.processInfo.thermalState
++
++    @MainActor private func rlportPrepareTouch() {
++        guard isRLPortRocketLeague else { return }
++        let touch = TouchControlsModel.shared
++        guard touch.visible, !touch.editing else { return }
++        // No global controls are replaced unless the player explicitly requests it.
++        if touch.controls.isEmpty {
++            ControlPresetsModel.shared.load(ControlPresetLayout.xboxID,
++                screen: ControlPresetsModel.currentScreen(), reason: "rlport-linux-start")
++        }
++        let ids = touch.controls.filter { $0.action.padName.map(TouchPadAction.supported) ?? false }.map(\.id)
++        GamepadInput.shared.configureTouch(controls: Set(ids), acceptingInput: true)
++        TouchMouseGate.padOverlay = !ids.isEmpty
++        ControlPresetsModel.shared.sessionBegan()
++        ControlPresetsModel.shared.logPlan(shown: true, accepting: true)
++    }
+     private var linuxPointer = CGPoint.zero
+     private var linuxKeys = Set<Int32>()
+     private var gameHost: UIViewController?
+@@ -731,6 +750,8 @@
+             guard rc == 0 else { throw Failure.message("The Linux renderer failed to start (\(rc)).") }
+             rc = socketDirectory.withCString { loaded.inputStart($0) }
+             guard rc == 0 else { throw Failure.message("The Linux controller server failed to start (\(rc)).") }
++            // Register a touch player before the Windows game discovers its controllers.
++            rlportPrepareTouch()
+         } catch {
+             running = false
+             status = error.localizedDescription + " Restart BCD."
+@@ -767,7 +788,9 @@
+                 DispatchQueue.main.async {
+                     self.logURL = log
+                     self.timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
+-                        loaded.setThermal(Int32(ProcessInfo.processInfo.thermalState.rawValue))
++                        let thermal = ProcessInfo.processInfo.thermalState
++                        loaded.setThermal(Int32(thermal.rawValue))
++                        if self.rlportThermal != thermal { self.rlportThermal = thermal }
+                         self.refreshOutput()
+                     }
+                 }
+@@ -1008,6 +1031,7 @@
+     @ObservedObject private var session = ObeliskLinuxSession.shared
+     @ObservedObject private var touch = TouchControlsModel.shared
+     @State private var keyboardVisible = false
++    @State private var rlportLayoutRequest = 0
+ 
+     /// Twenty's loading screen (LinuxLaunchProgress): the milestones seen so far, until the game's own first frames.
+     private var loadingScreen: some View {
+@@ -1039,17 +1063,27 @@
+         if session.mode == .game { gameBody } else { probeBody }
+     }
+ 
++    private var rlportThermalLabel: String {
++        switch session.rlportThermal {
++        case .nominal: return "Thermique normal"
++        case .fair: return "Thermique élevé"
++        case .serious: return "Thermique sérieux"
++        case .critical: return "Thermique critique"
++        @unknown default: return "Thermique ?"
++        }
++    }
++
+     private var gameBody: some View {
+         ZStack(alignment: .topTrailing) {
+             ObeliskDesktopSurface(keyboardVisible: keyboardVisible)
+                 .ignoresSafeArea()
+-            ObeliskLinuxTouchControls()
++            ObeliskLinuxTouchControls(layoutRequest: rlportLayoutRequest)
+             if session.gameFrames == 0 {
+                 loadingScreen
+                     .allowsHitTesting(false)
+             }
+             if let stats = session.stats {
+-                Text(stats.text)
++                Text(stats.text + (session.isRLPortRocketLeague ? " · " + rlportThermalLabel : ""))
+                     .font(.system(size: 11, weight: .medium, design: .monospaced))
+                     .foregroundStyle(.white)
+                     .padding(.horizontal, 8).padding(.vertical, 4)
+@@ -1062,6 +1096,11 @@
+                 Text(session.status)
+                 Toggle(isOn: $session.showStats) { Label("Performance stats", systemImage: "speedometer") }
+                 Toggle(isOn: $touch.visible) { Label("Touch controls", systemImage: "gamecontroller") }
++                if session.isRLPortRocketLeague {
++                    Button("Charger la manette Xbox", systemImage: "gamecontroller.fill") {
++                        rlportLayoutRequest += 1
++                    }
++                }
+                 Button(keyboardVisible ? "Hide keyboard" : "Keyboard", systemImage: "keyboard") { keyboardVisible.toggle() }
+                 Button("Back to BCD", systemImage: "rectangle.portrait.and.arrow.right") { session.dismissGame() }
+                 Button("Quit game", systemImage: "xmark.circle", role: .destructive) { session.requestGameStop() }
+@@ -1105,7 +1144,9 @@
+     static let programs: [String: String] = ["Sugar": "Binaries/Win64/RocketLeague_EAC.exe"]
+ 
+     static func wants(_ entry: LibraryEntry) -> Bool {
+-        BCDEpic.flag("BCD_WINE_LINUX", entry: entry, fallback: false)
++        // Use Epic's stable record ID, not a generic Launcher.exe name.
++        if BCDEpic.shared.record(forEntry: entry.id)?.app == "Sugar" { return true }
++        return BCDEpic.flag("BCD_WINE_LINUX", entry: entry, fallback: false)
+     }
+ 
+     /// Starts the game, or returns a message saying why it cannot.
+@@ -1183,7 +1224,9 @@
+ /// BCD's touch controls over the Linux game, as over a Wine iOS game: their controller buttons and sticks play as GamepadInput's
+ /// touch player (sent to the Linux input server, setLinuxOutput), their keys and mouse buttons go through SessionInput.
+ private struct ObeliskLinuxTouchControls: View {
++    let layoutRequest: Int
+     @ObservedObject private var model = TouchControlsModel.shared
++    @ObservedObject private var session = ObeliskLinuxSession.shared
+ 
+     var body: some View {
+         GeometryReader { geo in
+@@ -1194,9 +1237,15 @@
+                 }
+             }
+             .frame(width: geo.size.width, height: geo.size.height)
+-            .onAppear { configure() }
+-            .onChange(of: model.visible) { _, _ in configure() }
++            .onAppear { ensureLayout(geo); configure() }
++            .onChange(of: model.visible) { _, _ in ensureLayout(geo); configure() }
++            .onChange(of: geo.size) { _, _ in ensureLayout(geo); configure() }
+             .onChange(of: model.controls) { _, _ in configure() }
++            .onChange(of: model.editing) { _, _ in configure() }
++            .onChange(of: layoutRequest) { _, _ in
++                ensureLayout(geo, force: true)
++                configure()
++            }
+             .onDisappear {
+                 GamepadInput.shared.configureTouch(controls: [])
+                 TouchMouseGate.padOverlay = false
+@@ -1205,12 +1254,28 @@
+         .ignoresSafeArea()
+     }
+ 
+-    /// TouchControlsOverlay.configureGamepad's rule: the controls bound to a controller input connect the touch player.
++    // The default Wine iOS overlay initialises its layout. This Linux overlay did not.
++    private func ensureLayout(_ geo: GeometryProxy, force: Bool = false) {
++        guard session.isRLPortRocketLeague, !model.editing,
++              geo.size.width > 0, geo.size.height > 0 else { return }
++        guard force || (model.visible && model.controls.isEmpty) else { return }
++        let i = geo.safeAreaInsets
++        ControlPresetsModel.shared.load(ControlPresetLayout.xboxID,
++            screen: ControlPresetScreen(width: Double(geo.size.width), height: Double(geo.size.height),
++                left: Double(i.leading), right: Double(i.trailing), top: Double(i.top), bottom: Double(i.bottom)),
++            reason: force ? "rlport-linux-manual" : "rlport-linux-empty")
++        if force { model.visible = true; model.opacity = max(model.opacity, 0.65) }
++    }
++
+     private func configure() {
+         let ids = model.visible
+             ? model.controls.filter { $0.action.padName.map(TouchPadAction.supported) ?? false }.map(\.id) : []
+-        GamepadInput.shared.configureTouch(controls: Set(ids), acceptingInput: true)
+-        TouchMouseGate.padOverlay = !ids.isEmpty
++        let accepting = model.visible && !model.editing
++        GamepadInput.shared.configureTouch(controls: Set(ids), acceptingInput: accepting)
++        TouchMouseGate.padOverlay = accepting && !ids.isEmpty
++        if session.isRLPortRocketLeague {
++            ControlPresetsModel.shared.logPlan(shown: model.visible, accepting: accepting)
++        }
+     }
+ }
+ 
+@@ -1632,9 +1697,11 @@
+     func wineLinuxGroup(_ game: BCDGame, _ entry: LibraryEntry) -> BCDGameSettingGroup? {
+         guard game.store == .epic, ObeliskLinuxSession.bundled, let record = BCDEpic.shared.record(forEntry: entry.id) else { return nil }
+         let on = ObeliskLinuxEpicRoute.wants(entry)
++        let rocketLeague = record.app == "Sugar"
+         var settings = [BCDGameSetting(id: "winelinux.engine", title: "Start with Wine Linux", kind: .toggle,
+-                                       value: on ? "1" : "0", defaultValue: "0",
+-                                       note: "Starts the game in the Linux engine (Linux Wine on FEX), where an Easy Anti-Cheat that supports Linux runs unmodified. Rocket League is the game it was proven with. Open BCD fresh with JIT on, then press Play. Off, the game starts with Wine iOS as before.")]
++                                       value: on ? "1" : "0", defaultValue: rocketLeague ? "1" : "0",
++                                       note: "Starts the game in the Linux engine (Linux Wine on FEX), where an Easy Anti-Cheat that supports Linux runs unmodified. Rocket League is the game it was proven with. Open BCD fresh with JIT on, then press Play. Off, the game starts with Wine iOS as before.",
++                                       locked: rocketLeague ? "RLPort utilise Wine Linux pour Rocket League." : nil)]
+         let prefix = ObeliskLinuxSession.gameHome(record.app).appendingPathComponent("prefix", isDirectory: true)
+         if FileManager.default.fileExists(atPath: prefix.path) {
+             settings.append(BCDGameSetting(id: "winelinux.reset", title: "Reset Linux prefix", kind: .action,
+@@ -1656,6 +1723,7 @@
+         switch setting {
+         case "winelinux.engine":
+             // Written as 1 or 0 in the game's own file, which wins over a line typed into its config by hand.
++            if BCDEpic.shared.record(forEntry: entry.id)?.app == "Sugar" { return true }
+             setLine(game, "env.BCD_WINE_LINUX", value == "1" ? "1" : "0")
+         case "winelinux.reset":
+             guard !ObeliskLinuxSession.shared.requiresRestart, let record = BCDEpic.shared.record(forEntry: entry.id) else { return true }
+--- a/app/Madeira/BCDLiveFrontEnd.swift
++++ b/app/Madeira/BCDLiveFrontEnd.swift
+@@ -31,6 +31,10 @@
+     @ObservedObject private var jit = JITCoordinator.shared
+     @ObservedObject private var update = BCDUpdateNotice.shared
+     @ObservedObject private var memory = MemoryRightsNotice.shared
++    // RLPort modification, 2026-12-22. Existing installers and account flows only.
++    @ObservedObject private var rlportRuntime = ObeliskLinuxRuntimeModel.shared
++    @ObservedObject private var rlportEpic = BCDEpic.shared
++    @State private var rlportSetupDismissed = false
+     @StateObject private var focus = BCDFocus(watchControllers: false)
+     @StateObject private var systemMenu = BCDMenuModel()
+     @State private var appSheetPresented = false
+@@ -79,7 +83,14 @@
+ 
+     private func watching<Content: View>(_ content: Content) -> some View {
+         content
++            .safeAreaInset(edge: .top, spacing: 0) {
++                if !rlportSetupDismissed && !onboarding.presented && !rlportSetupReady
++                    && library.current == nil && !ObeliskLinuxSession.shared.running {
++                    rlportSetupCard
++                }
++            }
+             .onAppear {
++                rlportRuntime.refresh()
+                 live.connect(play: play, enableJIT: enableJIT)
+                 live.dockStart = startDock
+                 // An ended desktop session's surface never stays over the interface, and
+@@ -96,6 +107,7 @@
+             .onChange(of: scenePhase) { _, phase in
+                 guard phase == .active else { return }
+                 library.refreshFlag()
++                rlportRuntime.refresh()
+                 live.becameActive()
+                 update.recheckIfDue()
+             }
+@@ -116,6 +128,53 @@
+                 opening = entry.steamAppID != nil && SteamOwnedLibrary.cloudEnabled ? .cloud : nil
+                 live.sheet = .details(entry)
+             }
++    }
++
++    private var rlportGameInstalled: Bool {
++        guard let folder = rlportEpic.installs["Sugar"]?.hostFolder else { return false }
++        return FileManager.default.fileExists(atPath:
++            folder.appendingPathComponent("Binaries/Win64/RocketLeague_EAC.exe").path)
++    }
++
++    private var rlportSetupReady: Bool {
++        rlportRuntime.installed && rlportEpic.signedIn && rlportGameInstalled
++    }
++
++    private var rlportSetupCard: some View {
++        VStack(alignment: .leading, spacing: 8) {
++            HStack {
++                Image(systemName: "gamecontroller.fill").foregroundStyle(.cyan)
++                Text("RLPort · Configuration").font(.headline)
++                Spacer()
++                Button("Plus tard") { rlportSetupDismissed = true }
++                    .font(.caption)
++            }
++            if !rlportRuntime.installed {
++                Text("Wine Linux · requis").font(.subheadline.weight(.semibold))
++                Text(rlportRuntime.statusText).font(.caption)
++                if case .downloading(let f) = rlportRuntime.phase { ProgressView(value: f) }
++                if case .installing(let f) = rlportRuntime.phase { ProgressView(value: f) }
++                if case .verifying = rlportRuntime.phase { ProgressView() }
++                if let error = rlportRuntime.error { Text(error).font(.caption).foregroundStyle(.red) }
++                if !rlportRuntime.busy {
++                    Button("Installer Wine Linux (507 Mo)") { rlportRuntime.install() }
++                        .disabled(!ObeliskLinuxSession.bundled)
++                        .buttonStyle(.borderedProminent)
++                }
++            } else if !rlportEpic.signedIn {
++                Label("Wine Linux installé", systemImage: "checkmark.circle.fill").font(.caption)
++                Button("Connecter Epic Games") { rlportEpic.signIn() }
++                    .buttonStyle(.borderedProminent)
++            } else if !rlportGameInstalled {
++                Label("Wine Linux et Epic Games prêts", systemImage: "checkmark.circle.fill").font(.caption)
++                Text("Dans la bibliothèque Epic Games, installe Rocket League.").font(.subheadline)
++            }
++            Text("Le JIT sera demandé au lancement du jeu. Les données existantes sont conservées.")
++                .font(.caption2).foregroundStyle(.secondary)
++        }
++        .padding(12)
++        .frame(maxWidth: .infinity, alignment: .leading)
++        .background(.regularMaterial)
+     }
+ 
+     private func presenting<Content: View>(_ content: Content) -> some View {
+--- a/app/Madeira/ContentView.swift
++++ b/app/Madeira/ContentView.swift
+@@ -1277,7 +1277,7 @@
+              * two-column selection behaviour. */
+             NavigationStack {
+                 appChrome(rootContent
+-                    .navigationTitle("BCD")
++                    .navigationTitle("RLPort")
+                     .navigationBarTitleDisplayMode(.inline)
+                     .toolbarBackground(.regularMaterial, for: .navigationBar)
+                     .toolbarBackground(!Self.systemScrollEdge ? .visible : .automatic, for: .navigationBar))
+@@ -1594,6 +1594,9 @@
+         // (ObeliskLinuxBCD.swift), JIT first. Every other game takes the path below, unchanged.
+         if ObeliskLinuxEpicRoute.wants(entry) {
+             guard ObeliskLinuxSession.bundled else { library.error = "This build has no Wine Linux engine. Remove env.BCD_WINE_LINUX from the game's config."; return }
++            guard ObeliskLinuxRuntimeFiles.installed else {
++                library.error = "Installe Wine Linux dans la configuration RLPort, puis relance le jeu."; return
++            }
+             guard !ObeliskLinuxSession.shared.requiresRestart else {
+                 library.error = "Wine Linux already ran in this session. Close BCD fully and open it again, then press Play."; return
+             }
+--- a/app/Madeira/Info.plist
++++ b/app/Madeira/Info.plist
+@@ -16,7 +16,7 @@
+ 	<key>CFBundleDevelopmentRegion</key>
+ 	<string>en</string>
+ 	<key>CFBundleDisplayName</key>
+-	<string>BCD</string>
++	<string>RLPort</string>
+ 	<key>CFBundleExecutable</key>
+ 	<string>$(EXECUTABLE_NAME)</string>
+ 	<key>CFBundleIdentifier</key>
+@@ -24,11 +24,11 @@
+ 	<key>CFBundleInfoDictionaryVersion</key>
+ 	<string>6.0</string>
+ 	<key>CFBundleName</key>
+-	<string>BCD</string>
++	<string>RLPort</string>
+ 	<key>CFBundlePackageType</key>
+ 	<string>APPL</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>$(MARKETING_VERSION)</string>
++	<string>0.0.2</string>
+ 	<key>CFBundleURLTypes</key>
+ 	<array>
+ 		<dict>
+@@ -41,7 +41,7 @@
+ 		</dict>
+ 	</array>
+ 	<key>CFBundleVersion</key>
+-	<string>$(CURRENT_PROJECT_VERSION)</string>
++	<string>1009</string>
+ 	<key>GCSupportsGameMode</key>
+ 	<true/>
+ 	<key>LSApplicationCategoryType</key>
