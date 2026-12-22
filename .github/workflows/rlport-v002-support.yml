@@ -1,0 +1,174 @@
+name: RLPort 0.0.2 — iOS support libraries
+on:
+  push:
+    branches: [rlport-v002]
+    paths:
+      - .github/workflows/rlport-v002-support.yml
+permissions:
+  contents: read
+concurrency:
+  group: rlport-v002-support
+  cancel-in-progress: false
+jobs:
+  support-ios:
+    if: github.repository == 'mrporter47/RLPort-v001' && !github.event.repository.private
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: MrBouza/bcd-games
+          ref: 14952bb1a83d10d1e9853070aa4fe62d3d8b24e3
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /build/gnutls-ios/
+            /build/ffmpeg/
+            /build/rppairing-ios/
+            /build/freetype-ios/
+      - name: Verify host and cache fingerprint
+        id: key
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          test "$(git rev-parse HEAD)" = 14952bb1a83d10d1e9853070aa4fe62d3d8b24e3
+          mkdir -p app/Madeira/legal
+          key="$(printf '%s\n' "$(xcodebuild -version)" "$(xcrun --sdk iphoneos --show-sdk-version)" | shasum -a 256 | cut -d ' ' -f 1)"
+          echo "base=rlport-v002-support-14952bb-intel-${key}-v1" >> "$GITHUB_OUTPUT"
+      - name: Restore GnuTLS stack
+        id: tls
+        uses: actions/cache/restore@v4
+        with:
+          path: toolchains/gnutls-ios
+          key: ${{ steps.key.outputs.base }}-gnutls
+      - name: Build GnuTLS stack if missing
+        if: steps.tls.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd build/gnutls-ios/src && shasum -a 256 -c SHA256SUMS)
+          bash build/gnutls-ios/build.sh || { tail -n 40 build/gnutls-ios/obj/*.log; exit 1; }
+      - name: Verify GnuTLS stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd toolchains/gnutls-ios
+          libs=(lib/libgmp.a lib/libnettle.a lib/libhogweed.a lib/libgnutls.a)
+          for f in "${libs[@]}"; do test -s "$f"; xcrun lipo "$f" -verify_arch arm64; done
+          test -s include/gnutls/gnutls.h
+          if [[ "${{ steps.tls.outputs.cache-hit }}" == true ]]; then
+            shasum -a 256 -c rlport.sha256
+          else
+            shasum -a 256 "${libs[@]}" > rlport.sha256
+          fi
+      - name: Save verified GnuTLS stack
+        if: steps.tls.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: toolchains/gnutls-ios
+          key: ${{ steps.key.outputs.base }}-gnutls
+      - name: Restore FFmpeg
+        id: ffmpeg
+        uses: actions/cache/restore@v4
+        with:
+          path: toolchains/ffmpeg-ios
+          key: ${{ steps.key.outputs.base }}-ffmpeg
+      - name: Build FFmpeg if missing
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: bash build/ffmpeg/build.sh
+      - name: Verify FFmpeg
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd toolchains/ffmpeg-ios
+          libs=(lib/libavformat.a lib/libavcodec.a lib/libswresample.a lib/libavutil.a)
+          for f in "${libs[@]}"; do test -s "$f"; xcrun lipo "$f" -verify_arch arm64; done
+          test -s include/libavcodec/avcodec.h
+          if [[ "${{ steps.ffmpeg.outputs.cache-hit }}" == true ]]; then
+            shasum -a 256 -c rlport.sha256
+          else
+            shasum -a 256 "${libs[@]}" > rlport.sha256
+          fi
+      - name: Save verified FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: toolchains/ffmpeg-ios
+          key: ${{ steps.key.outputs.base }}-ffmpeg
+      - name: Restore FreeType
+        id: freetype
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build/freetype-ios/build/libfreetype.a
+            build/freetype-ios/build/rlport.sha256
+            build/freetype-ios/build/include
+            research/freetype/include
+          key: ${{ steps.key.outputs.base }}-freetype
+      - name: Build FreeType if missing
+        if: steps.freetype.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch VER-2-13-3 https://github.com/freetype/freetype.git research/freetype
+          bash build/freetype-ios/build.sh
+      - name: Verify FreeType
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s research/freetype/include/ft2build.h
+          cd build/freetype-ios/build
+          test -s libfreetype.a
+          xcrun lipo libfreetype.a -verify_arch arm64
+          if [[ "${{ steps.freetype.outputs.cache-hit }}" == true ]]; then
+            shasum -a 256 -c rlport.sha256
+          else
+            shasum -a 256 libfreetype.a > rlport.sha256
+          fi
+      - name: Save verified FreeType
+        if: steps.freetype.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build/freetype-ios/build/libfreetype.a
+            build/freetype-ios/build/rlport.sha256
+            build/freetype-ios/build/include
+            research/freetype/include
+          key: ${{ steps.key.outputs.base }}-freetype
+      - name: Restore rppairing archive
+        id: pairing
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            app/Madeira/libmadeira_rppairing.a
+            app/Madeira/libmadeira_rppairing.sha256
+            app/Madeira/legal/LICENSES-rppairing-crates.txt
+          key: ${{ steps.key.outputs.base }}-rppairing
+      - name: Build rppairing if missing
+        if: steps.pairing.outputs.cache-hit != 'true'
+        run: |
+          rustup target add aarch64-apple-ios
+          bash build/rppairing-ios/build.sh
+      - name: Verify rppairing
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd app/Madeira
+          test -s libmadeira_rppairing.a
+          test -s legal/LICENSES-rppairing-crates.txt
+          xcrun lipo libmadeira_rppairing.a -verify_arch arm64
+          if [[ "${{ steps.pairing.outputs.cache-hit }}" == true ]]; then
+            shasum -a 256 -c libmadeira_rppairing.sha256
+          else
+            shasum -a 256 libmadeira_rppairing.a legal/LICENSES-rppairing-crates.txt > libmadeira_rppairing.sha256
+          fi
+      - name: Save verified rppairing
+        if: steps.pairing.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            app/Madeira/libmadeira_rppairing.a
+            app/Madeira/libmadeira_rppairing.sha256
+            app/Madeira/legal/LICENSES-rppairing-crates.txt
+          key: ${{ steps.key.outputs.base }}-rppairing
