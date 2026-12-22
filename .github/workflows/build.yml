@@ -11,6 +11,7 @@ on:
           - preflight
           - linux-preflight
           - linux-engine
+          - linux-render
           - llvm
           - fex
           - i386
@@ -68,14 +69,14 @@ jobs:
           runner = os.environ["MACOS_RUNNER"]
           if runner not in {"macos-26", "xcode-27", "macos-15", "macos-26-intel"}:
               raise SystemExit("Only standard macOS runners are allowed")
-          if runner == "macos-26-intel" and stage not in {"preflight", "fex", "llvm", "windows", "linux-preflight", "linux-engine"}:
+          if runner == "macos-26-intel" and stage not in {"preflight", "fex", "llvm", "windows", "linux-preflight", "linux-engine", "linux-render"}:
               raise SystemExit("Intel cross-build experimental: remaining runtime and IPA stages require validation")
-          if stage in {"linux-preflight", "linux-engine"} and runner != "macos-26-intel":
+          if stage in {"linux-preflight", "linux-engine", "linux-render"} and runner != "macos-26-intel":
               raise SystemExit("Wine Linux source trial requires macos-26-intel")
           if runner == "macos-15" and stage != "preflight":
               raise SystemExit("macos-15 is experimental; validate its preflight before enabling builds")
           limit = int(os.environ["MINUTES"])
-          stages = {"linux-preflight", "linux-engine", "preflight", "llvm", "fex", "i386", "dock", "windows", "moltenvk", "zink", "mesa-d3d12", "vulkan-pe", "kosmickrisp", "ipa"}
+          stages = {"linux-preflight", "linux-engine", "linux-render", "preflight", "llvm", "fex", "i386", "dock", "windows", "moltenvk", "zink", "mesa-d3d12", "vulkan-pe", "kosmickrisp", "ipa"}
           if stage not in stages or not (1 <= limit <= (10 if stage in {"preflight", "linux-preflight"} else 180)):
               raise SystemExit("Invalid stage or time limit; preflight <= 10, other stages <= 180 minutes")
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
@@ -83,7 +84,7 @@ jobs:
           PY
   execute:
     needs: guard
-    if: inputs.stage != 'linux-preflight' && inputs.stage != 'linux-engine'
+    if: inputs.stage != 'linux-preflight' && inputs.stage != 'linux-engine' && inputs.stage != 'linux-render'
     runs-on: ${{ needs.guard.outputs.runner }}
     timeout-minutes: ${{ fromJSON(needs.guard.outputs.minutes) }}
     env:
@@ -467,7 +468,7 @@ jobs:
 
   linux_engine:
     needs: guard
-    if: inputs.stage == 'linux-preflight' || inputs.stage == 'linux-engine'
+    if: inputs.stage == 'linux-preflight' || inputs.stage == 'linux-engine' || inputs.stage == 'linux-render'
     runs-on: ${{ needs.guard.outputs.runner }}
     timeout-minutes: ${{ fromJSON(needs.guard.outputs.minutes) }}
     env:
@@ -523,26 +524,26 @@ jobs:
       - name: Prepare pinned Wine Linux sources
         run: bash rlport/tools/build-wine-linux.sh prepare
       - name: Check build tools
-        if: inputs.stage == 'linux-engine'
+        if: inputs.stage != 'linux-preflight'
         run: |
           command -v cmake || brew install cmake
           command -v ninja || brew install ninja
       - uses: actions/cache/restore@v4
         id: linux_fex
-        if: inputs.stage == 'linux-engine'
+        if: inputs.stage != 'linux-preflight'
         with:
           path: |
             linux-build/fex-ios
             !linux-build/fex-ios/**/*.o
           key: rlport-linux-v1-${{ steps.linux_sdk.outputs.key }}-${{ hashFiles('rlport/wine-linux-lock.json', 'rlport/tools/build-wine-linux.sh') }}-fex
       - name: Build Linux fex
-        if: inputs.stage == 'linux-engine' && steps.linux_fex.outputs.cache-hit != 'true'
+        if: inputs.stage != 'linux-preflight' && steps.linux_fex.outputs.cache-hit != 'true'
         run: bash rlport/tools/build-wine-linux.sh fex
       - name: Verify Linux fex ARM64 archives
-        if: inputs.stage == 'linux-engine'
+        if: inputs.stage != 'linux-preflight'
         run: bash rlport/tools/build-wine-linux.sh verify-fex
       - uses: actions/cache/save@v4
-        if: inputs.stage == 'linux-engine' && steps.linux_fex.outputs.cache-hit != 'true'
+        if: inputs.stage != 'linux-preflight' && steps.linux_fex.outputs.cache-hit != 'true'
         with:
           path: |
             linux-build/fex-ios
@@ -550,20 +551,20 @@ jobs:
           key: rlport-linux-v1-${{ steps.linux_sdk.outputs.key }}-${{ hashFiles('rlport/wine-linux-lock.json', 'rlport/tools/build-wine-linux.sh') }}-fex
       - uses: actions/cache/restore@v4
         id: linux_lkd
-        if: inputs.stage == 'linux-engine'
+        if: inputs.stage != 'linux-preflight'
         with:
           path: |
             linux-build/lkd-ios
             !linux-build/lkd-ios/**/*.o
           key: rlport-linux-v1-${{ steps.linux_sdk.outputs.key }}-${{ hashFiles('rlport/wine-linux-lock.json', 'rlport/tools/build-wine-linux.sh') }}-lkd
       - name: Build Linux lkd
-        if: inputs.stage == 'linux-engine' && steps.linux_lkd.outputs.cache-hit != 'true'
+        if: inputs.stage != 'linux-preflight' && steps.linux_lkd.outputs.cache-hit != 'true'
         run: bash rlport/tools/build-wine-linux.sh lkd
       - name: Verify Linux lkd ARM64 archives
-        if: inputs.stage == 'linux-engine'
+        if: inputs.stage != 'linux-preflight'
         run: bash rlport/tools/build-wine-linux.sh verify-lkd
       - uses: actions/cache/save@v4
-        if: inputs.stage == 'linux-engine' && steps.linux_lkd.outputs.cache-hit != 'true'
+        if: inputs.stage != 'linux-preflight' && steps.linux_lkd.outputs.cache-hit != 'true'
         with:
           path: |
             linux-build/lkd-ios
@@ -571,25 +572,86 @@ jobs:
           key: rlport-linux-v1-${{ steps.linux_sdk.outputs.key }}-${{ hashFiles('rlport/wine-linux-lock.json', 'rlport/tools/build-wine-linux.sh') }}-lkd
       - uses: actions/cache/restore@v4
         id: linux_bridge
-        if: inputs.stage == 'linux-engine'
+        if: inputs.stage != 'linux-preflight'
         with:
           path: |
             linux-build/fexdarwin-ios
             !linux-build/fexdarwin-ios/**/*.o
           key: rlport-linux-v1-${{ steps.linux_sdk.outputs.key }}-${{ hashFiles('rlport/wine-linux-lock.json', 'rlport/tools/build-wine-linux.sh') }}-bridge
       - name: Build Linux bridge
-        if: inputs.stage == 'linux-engine' && steps.linux_bridge.outputs.cache-hit != 'true'
+        if: inputs.stage != 'linux-preflight' && steps.linux_bridge.outputs.cache-hit != 'true'
         run: bash rlport/tools/build-wine-linux.sh bridge
       - name: Verify Linux bridge ARM64 archives
-        if: inputs.stage == 'linux-engine'
+        if: inputs.stage != 'linux-preflight'
         run: bash rlport/tools/build-wine-linux.sh verify-bridge
       - uses: actions/cache/save@v4
-        if: inputs.stage == 'linux-engine' && steps.linux_bridge.outputs.cache-hit != 'true'
+        if: inputs.stage != 'linux-preflight' && steps.linux_bridge.outputs.cache-hit != 'true'
         with:
           path: |
             linux-build/fexdarwin-ios
             !linux-build/fexdarwin-ios/**/*.o
           key: rlport-linux-v1-${{ steps.linux_sdk.outputs.key }}-${{ hashFiles('rlport/wine-linux-lock.json', 'rlport/tools/build-wine-linux.sh') }}-bridge
+      - uses: actions/checkout@v4
+        if: inputs.stage == 'linux-render'
+        with:
+          repository: Zagrios/neptune
+          ref: 265be8af17861c31f0f121f660d429a47fd3adce
+          path: neptune
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: inputs.stage == 'linux-render'
+        with:
+          repository: anholt/libepoxy
+          ref: c84bc9459357a40e46e2fec0408d04fbdde2c973
+          path: libepoxy
+          persist-credentials: false
+      - id: linux_render
+        if: inputs.stage == 'linux-render'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            linux-render/prefix-ios
+            linux-render/neptune-ios/**/*.a
+            linux-render/neptune-ios/vtest/virgl_test_server.p/meson-generated_.._.._src_gallium_u_format_table.c.o
+          key: rlport-render-v1-${{ steps.linux_sdk.outputs.key }}-${{ hashFiles('rlport/tools/build-linux-render.sh', 'rlport/wine-linux-lock.json') }}-neptune
+      - name: Build Neptune and libepoxy for iOS ARM64
+        if: inputs.stage == 'linux-render' && steps.linux_render.outputs.cache-hit != 'true'
+        run: |
+          command -v pkg-config || brew install pkg-config
+          bash rlport/tools/build-linux-render.sh render
+      - name: Verify renderer input archives
+        if: inputs.stage == 'linux-render'
+        run: bash rlport/tools/build-linux-render.sh verify-render
+      - uses: actions/cache/save@v4
+        if: inputs.stage == 'linux-render' && steps.linux_render.outputs.cache-hit != 'true'
+        with:
+          path: |
+            linux-render/prefix-ios
+            linux-render/neptune-ios/**/*.a
+            linux-render/neptune-ios/vtest/virgl_test_server.p/meson-generated_.._.._src_gallium_u_format_table.c.o
+          key: rlport-render-v1-${{ steps.linux_sdk.outputs.key }}-${{ hashFiles('rlport/tools/build-linux-render.sh', 'rlport/wine-linux-lock.json') }}-neptune
+      - id: linux_core
+        if: inputs.stage == 'linux-render'
+        uses: actions/cache/restore@v4
+        with:
+          path: linux-core/ObeliskCore.framework
+          key: rlport-render-v1-${{ steps.linux_sdk.outputs.key }}-${{ hashFiles('rlport/tools/build-linux-render.sh', 'rlport/wine-linux-lock.json', 'rlport/tools/build-wine-linux.sh') }}-core
+      - name: Link ObeliskCore with the cached renderer and engine
+        if: inputs.stage == 'linux-render' && steps.linux_core.outputs.cache-hit != 'true'
+        run: bash rlport/tools/build-linux-render.sh core
+      - name: Verify ObeliskCore ARM64 iOS and exported ABI
+        if: inputs.stage == 'linux-render'
+        run: bash rlport/tools/build-linux-render.sh verify-core
+      - uses: actions/cache/save@v4
+        if: inputs.stage == 'linux-render' && steps.linux_core.outputs.cache-hit != 'true'
+        with:
+          path: linux-core/ObeliskCore.framework
+          key: rlport-render-v1-${{ steps.linux_sdk.outputs.key }}-${{ hashFiles('rlport/tools/build-linux-render.sh', 'rlport/wine-linux-lock.json', 'rlport/tools/build-wine-linux.sh') }}-core
+      - name: Record renderer scope
+        if: inputs.stage == 'linux-render'
+        run: |
+          echo 'Neptune renderer and ObeliskCore verified; DXMTNative, guest runtime and IPA are not validated.' >> "$GITHUB_STEP_SUMMARY"
       - name: Record scope
+        if: inputs.stage != 'linux-render'
         run: |
           echo 'Wine Linux source preparation / core archives only. Renderer, ObeliskCore, guest runtime and final IPA not validated.' >> "$GITHUB_STEP_SUMMARY"
