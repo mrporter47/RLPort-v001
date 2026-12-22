@@ -818,11 +818,29 @@ jobs:
           fail-on-cache-miss: true
       - name: Validate frameworks and retrieve pinned candidate submodules
         run: bash rlport/tools/build-linux-app-native.sh prepare
-      - name: Install build dependencies
+      - name: Reuse runner tools (no Homebrew upgrades or LLVM source build)
+        timeout-minutes: 8
+        env:
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
         run: |
-          brew install cmake ninja meson pkg-config autoconf automake libtool bison flex sevenzip llvm
-          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          set -euo pipefail
+          # These tools are sufficient for the actual native build scripts.
+          for tool in cmake ninja pkg-config autoconf make python3 rustup; do
+            command -v "$tool"
+          done
+          xcrun --find clang
+          xcrun --find flex
+          # Wine needs GNU Bison 3.x. Reuse an installed copy, otherwise use
+          # the prebuilt bottle verified available in run 50986773544.
+          bison_dir="$(brew --prefix)/opt/bison/bin"
+          if [[ ! -x "$bison_dir/bison" ]]; then
+            brew install --force-bottle bison
+          fi
+          "$bison_dir/bison" --version | sed -n '1p'
+          echo "$bison_dir" >> "$GITHUB_PATH"
+          # Do not install meson / sevenzip / unversioned llvm here.
+          # DXMT uses cached iOS LLVM. Wine needs only host llvm-objcopy.
       - id: support
         uses: actions/cache/restore@v4
         with:
@@ -874,6 +892,28 @@ jobs:
             madeira-linux/app/Madeira/libntdll_unix.a
             madeira-linux/app/Madeira/libwin32u_unix.a
           key: rlport-linux-app-v1-${{ steps.sdk.outputs.key }}-${{ hashFiles('rlport/tools/build-linux-app-native.sh', 'rlport/upstream-lock.json', 'rlport/wine-linux-lock.json') }}-wine
+      - name: Prepare existing or pinned prebuilt host llvm-objcopy
+        if: steps.wine.outputs.cache-hit != 'true'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          tool="$(command -v llvm-objcopy || xcrun --find llvm-objcopy 2>/dev/null || true)"
+          if [[ -z "$tool" ]]; then
+            for candidate in /usr/local/opt/llvm*/bin/llvm-objcopy; do
+              if [[ -x "$candidate" ]]; then tool="$candidate"; break; fi
+            done
+          fi
+          # The upstream setup script verifies the pinned archive's SHA-256.
+          # This is also the toolchain required by build-wine.sh.
+          bash madeira-linux/tools/build/setup-llvm-mingw.sh
+          if [[ -z "$tool" ]]; then
+            tool="$PWD/madeira-linux/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/llvm-objcopy"
+          fi
+          test -x "$tool"
+          "$tool" --version
+          mkdir -p "$RUNNER_TEMP/rlport-host-tools"
+          ln -sf "$tool" "$RUNNER_TEMP/rlport-host-tools/llvm-objcopy"
+          echo "$RUNNER_TEMP/rlport-host-tools" >> "$GITHUB_PATH"
       - name: Build wine from source
         if: steps.wine.outputs.cache-hit != 'true'
         run: bash rlport/tools/build-linux-app-native.sh wine
