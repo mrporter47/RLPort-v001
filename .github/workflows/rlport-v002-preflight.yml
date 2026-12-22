@@ -1,4 +1,4 @@
-name: RLPort 0.0.2 — preflight Xcode
+name: RLPort 0.0.2 — preflight Xcode Intel
 on:
   push:
     branches: [rlport-v002]
@@ -13,7 +13,7 @@ concurrency:
 jobs:
   source-preflight:
     if: github.repository == 'mrporter47/RLPort-v001' && !github.event.repository.private
-    runs-on: xcode-27
+    runs-on: macos-26-intel
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
@@ -26,7 +26,18 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           xcrun swiftc --version
-          test "$(uname -m)" = arm64
+          test "$(uname -m)" = x86_64
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          sdk_version="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iOS SDK: $sdk_version; previous IPA used iOS SDK 27.2."
+          if [[ "$sdk_version" != 27.* ]]; then
+            echo "::notice::This SDK differs from the original IPA; syntax checks do not establish full compatibility."
+          fi
+          # Prove that this Intel host can actually produce iOS ARM64 code.
+          printf 'public func rlportProbe() -> Int { 42 }\n' > "$RUNNER_TEMP/rlport-probe.swift"
+          xcrun --sdk iphoneos swiftc -sdk "$sdk" -target arm64-apple-ios18.0 -parse-as-library -emit-object "$RUNNER_TEMP/rlport-probe.swift" -o "$RUNNER_TEMP/rlport-probe.o"
+          xcrun lipo -verify_arch arm64 "$RUNNER_TEMP/rlport-probe.o"
+          file "$RUNNER_TEMP/rlport-probe.o"
       - uses: actions/checkout@v4
         with:
           repository: MrBouza/bcd-games
