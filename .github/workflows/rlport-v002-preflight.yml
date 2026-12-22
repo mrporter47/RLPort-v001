@@ -36,7 +36,7 @@ jobs:
           # Prove that this Intel host can actually produce iOS ARM64 code.
           printf 'public func rlportProbe() -> Int { 42 }\n' > "$RUNNER_TEMP/rlport-probe.swift"
           xcrun --sdk iphoneos swiftc -sdk "$sdk" -target arm64-apple-ios18.0 -parse-as-library -emit-object "$RUNNER_TEMP/rlport-probe.swift" -o "$RUNNER_TEMP/rlport-probe.o"
-          xcrun lipo -verify_arch arm64 "$RUNNER_TEMP/rlport-probe.o"
+          xcrun lipo "$RUNNER_TEMP/rlport-probe.o" -verify_arch arm64
           file "$RUNNER_TEMP/rlport-probe.o"
       - uses: actions/checkout@v4
         with:
