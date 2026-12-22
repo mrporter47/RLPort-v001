@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "madeira_linux": {
+    "repository": "User-8753102/madeira-linux",
+    "commit": "ade4a2ab3a6f6caa4a3a563815a3f1bc5d7213c7",
+    "tag": "0.2.183-eac"
+  },
+  "voile_lkd": {
+    "repository": "Zagrios/voile-lkd",
+    "commit": "6748f96c995b0f4b54266ddbd9ff7040fa0651df"
+  },
+  "fex_linux": {
+    "repository": "Zagrios/FEX",
+    "commit": "2a1728358a7025f7e0b016c01de039bd9614952e"
+  },
+  "neptune": {
+    "repository": "Zagrios/neptune",
+    "commit": "265be8af17861c31f0f121f660d429a47fd3adce"
+  },
+  "dxmt_native": {
+    "repository": "Zagrios/dxmt",
+    "commit": "a69fd3e089b53b664111543e73e9b3ad3d99c045"
+  },
+  "voile_runtime": {
+    "version": "v26.3.0-26",
+    "sha256": "16f7b25a8e3c177c6b2ddded3babf7667273d9f7a7f03778bbfca5026a1a47d2",
+    "distribution": "download at runtime, not bundled"
+  },
+  "target": {
+    "platform": "iphoneos",
+    "arch": "arm64",
+    "deployment": "17.4"
+  }
+}
