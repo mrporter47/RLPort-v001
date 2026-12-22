@@ -66,8 +66,8 @@ jobs:
           runner = os.environ["MACOS_RUNNER"]
           if runner not in {"macos-26", "xcode-27", "macos-15", "macos-26-intel"}:
               raise SystemExit("Only standard macOS runners are allowed")
-          if runner == "macos-26-intel" and stage not in {"preflight", "fex", "llvm"}:
-              raise SystemExit("Intel cross-build experimental: host-sensitive Wine/DXMT stages require validation")
+          if runner == "macos-26-intel" and stage not in {"preflight", "fex", "llvm", "windows"}:
+              raise SystemExit("Intel cross-build experimental: remaining runtime and IPA stages require validation")
           if runner == "macos-15" and stage != "preflight":
               raise SystemExit("macos-15 is experimental; validate its preflight before enabling builds")
           limit = int(os.environ["MINUTES"])
@@ -247,7 +247,7 @@ jobs:
             madeira/toolchains/llvm-ios-build/include
             madeira/toolchains/llvm-project/llvm/include
       - id: fex
-        if: inputs.stage == 'fex' || inputs.stage == 'ipa'
+        if: inputs.stage == 'fex' || inputs.stage == 'windows' || inputs.stage == 'ipa'
         uses: actions/cache/restore@v4
         with:
           key: ${{ steps.key.outputs.base }}-fex
@@ -299,7 +299,7 @@ jobs:
           brew install ninja
           tools/build/build-fex-ios.sh
       - name: Verify native FEX archive architectures
-        if: inputs.stage == 'fex' || inputs.stage == 'ipa'
+        if: inputs.stage == 'fex' || inputs.stage == 'windows' || inputs.stage == 'ipa'
         working-directory: madeira
         run: |
           set -euxo pipefail
@@ -348,6 +348,28 @@ jobs:
         with:
           key: ${{ steps.key.outputs.base }}-runtime-${{ inputs.stage }}
           path: madeira/.runtime-cache/${{ inputs.stage }}
+      - name: Verify Intel-host Windows cross compilers
+        if: inputs.stage == 'windows' && inputs.macos_runner == 'macos-26-intel' && steps.runtime.outputs.cache-hit != 'true'
+        working-directory: madeira
+        run: |
+          set -euxo pipefail
+          tools/build/setup-llvm-mingw.sh
+          tc="$PWD/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          printf 'int rlport_cross_probe(void) { return 1; }\n' > "$tmp/probe.c"
+          for arch in aarch64 arm64ec; do
+            "$tc/$arch-w64-mingw32-clang" -c "$tmp/probe.c" -o "$tmp/$arch.obj"
+          done
+          python3 - "$tmp" <<'PY'
+          import pathlib, struct, sys
+          root = pathlib.Path(sys.argv[1])
+          for arch, expected in (("aarch64", 0xaa64), ("arm64ec", 0xa641)):
+              obj = root / (arch + ".obj")
+              machine, = struct.unpack_from("<H", obj.read_bytes())
+              assert machine == expected, f"{arch}: unexpected COFF machine {machine:#x}"
+              print(f"{arch}: COFF machine {machine:#x}, OK")
+          PY
       - name: Build and verify runtime component
         if: contains(fromJSON('["dock","windows","moltenvk","zink","mesa-d3d12","vulkan-pe","kosmickrisp"]'), inputs.stage)
         working-directory: madeira
