@@ -13,6 +13,7 @@ on:
           - linux-engine
           - linux-render
           - linux-dxmt
+          - linux-app-native
           - llvm
           - fex
           - i386
@@ -70,14 +71,14 @@ jobs:
           runner = os.environ["MACOS_RUNNER"]
           if runner not in {"macos-26", "xcode-27", "macos-15", "macos-26-intel"}:
               raise SystemExit("Only standard macOS runners are allowed")
-          if runner == "macos-26-intel" and stage not in {"preflight", "fex", "llvm", "windows", "linux-preflight", "linux-engine", "linux-render", "linux-dxmt"}:
+          if runner == "macos-26-intel" and stage not in {"preflight", "fex", "llvm", "windows", "linux-preflight", "linux-engine", "linux-render", "linux-dxmt", "linux-app-native"}:
               raise SystemExit("Intel cross-build experimental: remaining runtime and IPA stages require validation")
-          if stage in {"linux-preflight", "linux-engine", "linux-render", "linux-dxmt"} and runner != "macos-26-intel":
+          if stage in {"linux-preflight", "linux-engine", "linux-render", "linux-dxmt", "linux-app-native"} and runner != "macos-26-intel":
               raise SystemExit("Wine Linux source trial requires macos-26-intel")
           if runner == "macos-15" and stage != "preflight":
               raise SystemExit("macos-15 is experimental; validate its preflight before enabling builds")
           limit = int(os.environ["MINUTES"])
-          stages = {"linux-preflight", "linux-engine", "linux-render", "linux-dxmt", "preflight", "llvm", "fex", "i386", "dock", "windows", "moltenvk", "zink", "mesa-d3d12", "vulkan-pe", "kosmickrisp", "ipa"}
+          stages = {"linux-preflight", "linux-engine", "linux-render", "linux-dxmt", "linux-app-native", "preflight", "llvm", "fex", "i386", "dock", "windows", "moltenvk", "zink", "mesa-d3d12", "vulkan-pe", "kosmickrisp", "ipa"}
           if stage not in stages or not (1 <= limit <= (10 if stage in {"preflight", "linux-preflight"} else 180)):
               raise SystemExit("Invalid stage or time limit; preflight <= 10, other stages <= 180 minutes")
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
@@ -85,7 +86,7 @@ jobs:
           PY
   execute:
     needs: guard
-    if: inputs.stage != 'linux-preflight' && inputs.stage != 'linux-engine' && inputs.stage != 'linux-render' && inputs.stage != 'linux-dxmt'
+    if: inputs.stage != 'linux-preflight' && inputs.stage != 'linux-engine' && inputs.stage != 'linux-render' && inputs.stage != 'linux-dxmt' && inputs.stage != 'linux-app-native'
     runs-on: ${{ needs.guard.outputs.runner }}
     timeout-minutes: ${{ fromJSON(needs.guard.outputs.minutes) }}
     env:
@@ -744,3 +745,167 @@ jobs:
           key: rlport-dxmt-v1-${{ steps.sdk.outputs.key }}-${{ hashFiles('rlport/tools/build-linux-dxmt.sh','rlport/wine-linux-lock.json') }}
       - name: Report scope
         run: echo 'DXMTNative source build verified for ARM64 iOS. App integration and IPA remain separate.' >> "$GITHUB_STEP_SUMMARY"
+
+  linux_app_native:
+    needs: guard
+    if: inputs.stage == 'linux-app-native'
+    runs-on: macos-26-intel
+    timeout-minutes: ${{ fromJSON(needs.guard.outputs.minutes) }}
+    env:
+      JOBS: '3'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rlport
+          persist-credentials: false
+      - name: Verify Intel runner, pinned SDK and source lock
+        id: sdk
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          xcodebuild -version | grep -E '^Xcode 26\.6(\.0)?$'
+          xcrun --sdk iphoneos --show-sdk-version | grep -E '^26\.5(\.0)?$'
+          key="$( (xcodebuild -version; xcrun --sdk iphoneos --show-sdk-build-version; xcrun --sdk iphoneos clang --version; uname -sm) | shasum -a 256 | cut -d ' ' -f 1)"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import json
+          d=json.load(open('rlport/wine-linux-lock.json'))
+          assert d['madeira_linux']['commit']=='ade4a2ab3a6f6caa4a3a563815a3f1bc5d7213c7'
+          assert d['dxmt_native']['commit']=='a69fd3e089b53b664111543e73e9b3ad3d99c045'
+          PY
+      - uses: actions/checkout@v4
+        with:
+          repository: User-8753102/madeira-linux
+          ref: ade4a2ab3a6f6caa4a3a563815a3f1bc5d7213c7
+          path: madeira-linux
+          persist-credentials: false
+      - name: Restore Linux engine framework
+        uses: actions/cache/restore@v4
+        with:
+          key: rlport-render-v1-${{ steps.sdk.outputs.key }}-${{ hashFiles('rlport/tools/build-linux-render.sh', 'rlport/wine-linux-lock.json', 'rlport/tools/build-wine-linux.sh') }}-core
+          path: |
+            linux-core/ObeliskCore.framework
+          fail-on-cache-miss: true
+      - name: Restore Linux DXMT framework
+        uses: actions/cache/restore@v4
+        with:
+          key: rlport-dxmt-v1-${{ steps.sdk.outputs.key }}-${{ hashFiles('rlport/tools/build-linux-dxmt.sh','rlport/wine-linux-lock.json') }}
+          path: |
+            linux-dxmt/DXMTNative.framework
+          fail-on-cache-miss: true
+      - name: Restore original iOS FEX (candidate app-link ABI)
+        uses: actions/cache/restore@v4
+        with:
+          key: rlport-v2-macos-26-intel-macOS-X64-abdcfc623eaab278cca4-7f6c268484e1877a3eef-8651d52c21275b91dcb0-6ca32306a905b50a170cd72ed361cb0638142afecb43466aaebbd9e3bd275b32-fex
+          path: |
+            madeira/FEX/build-ios
+            !madeira/FEX/build-ios/**/*.o
+          fail-on-cache-miss: true
+      - name: Restore original iOS LLVM
+        uses: actions/cache/restore@v4
+        with:
+          key: rlport-v2-macos-26-intel-macOS-X64-abdcfc623eaab278cca4-7f6c268484e1877a3eef-8651d52c21275b91dcb0-6ca32306a905b50a170cd72ed361cb0638142afecb43466aaebbd9e3bd275b32-llvm
+          path: |
+            madeira/toolchains/llvm-ios-build/.madeira-cache.sha256
+            madeira/toolchains/llvm-ios-build/lib/*.a
+            madeira/toolchains/llvm-ios-build/include
+            madeira/toolchains/llvm-project/llvm/include
+          fail-on-cache-miss: true
+      - name: Validate frameworks and retrieve pinned candidate submodules
+        run: bash rlport/tools/build-linux-app-native.sh prepare
+      - name: Install build dependencies
+        run: |
+          brew install cmake ninja meson pkg-config autoconf automake libtool bison flex sevenzip llvm
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+      - id: support
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            madeira-linux/toolchains/gnutls-ios
+            madeira-linux/toolchains/ffmpeg-ios
+            madeira-linux/build/freetype-ios/build/libfreetype.a
+            madeira-linux/build/freetype-ios/build/include
+            madeira-linux/research/freetype/include
+            madeira-linux/app/Madeira/libgnutls.a
+            madeira-linux/app/Madeira/libhogweed.a
+            madeira-linux/app/Madeira/libnettle.a
+            madeira-linux/app/Madeira/libgmp.a
+            madeira-linux/app/Madeira/libavformat.a
+            madeira-linux/app/Madeira/libavcodec.a
+            madeira-linux/app/Madeira/libswresample.a
+            madeira-linux/app/Madeira/libavutil.a
+            madeira-linux/app/Madeira/libmadeira_rppairing.a
+          key: rlport-linux-app-v1-${{ steps.sdk.outputs.key }}-${{ hashFiles('rlport/tools/build-linux-app-native.sh', 'rlport/upstream-lock.json', 'rlport/wine-linux-lock.json') }}-support
+      - name: Build support from source
+        if: steps.support.outputs.cache-hit != 'true'
+        run: bash rlport/tools/build-linux-app-native.sh support
+      - name: Verify support archives
+        run: bash rlport/tools/build-linux-app-native.sh verify-support
+      - uses: actions/cache/save@v4
+        if: steps.support.outputs.cache-hit != 'true'
+        with:
+          path: |
+            madeira-linux/toolchains/gnutls-ios
+            madeira-linux/toolchains/ffmpeg-ios
+            madeira-linux/build/freetype-ios/build/libfreetype.a
+            madeira-linux/build/freetype-ios/build/include
+            madeira-linux/research/freetype/include
+            madeira-linux/app/Madeira/libgnutls.a
+            madeira-linux/app/Madeira/libhogweed.a
+            madeira-linux/app/Madeira/libnettle.a
+            madeira-linux/app/Madeira/libgmp.a
+            madeira-linux/app/Madeira/libavformat.a
+            madeira-linux/app/Madeira/libavcodec.a
+            madeira-linux/app/Madeira/libswresample.a
+            madeira-linux/app/Madeira/libavutil.a
+            madeira-linux/app/Madeira/libmadeira_rppairing.a
+          key: rlport-linux-app-v1-${{ steps.sdk.outputs.key }}-${{ hashFiles('rlport/tools/build-linux-app-native.sh', 'rlport/upstream-lock.json', 'rlport/wine-linux-lock.json') }}-support
+      - id: wine
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            madeira-linux/app/Madeira/libwineserver.a
+            madeira-linux/app/Madeira/libntdll_unix.a
+            madeira-linux/app/Madeira/libwin32u_unix.a
+          key: rlport-linux-app-v1-${{ steps.sdk.outputs.key }}-${{ hashFiles('rlport/tools/build-linux-app-native.sh', 'rlport/upstream-lock.json', 'rlport/wine-linux-lock.json') }}-wine
+      - name: Build wine from source
+        if: steps.wine.outputs.cache-hit != 'true'
+        run: bash rlport/tools/build-linux-app-native.sh wine
+      - name: Verify wine archives
+        run: bash rlport/tools/build-linux-app-native.sh verify-wine
+      - uses: actions/cache/save@v4
+        if: steps.wine.outputs.cache-hit != 'true'
+        with:
+          path: |
+            madeira-linux/app/Madeira/libwineserver.a
+            madeira-linux/app/Madeira/libntdll_unix.a
+            madeira-linux/app/Madeira/libwin32u_unix.a
+          key: rlport-linux-app-v1-${{ steps.sdk.outputs.key }}-${{ hashFiles('rlport/tools/build-linux-app-native.sh', 'rlport/upstream-lock.json', 'rlport/wine-linux-lock.json') }}-wine
+      - id: legacydxmt
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            madeira-linux/app/Madeira/libdxmt_combined.a
+          key: rlport-linux-app-v1-${{ steps.sdk.outputs.key }}-${{ hashFiles('rlport/tools/build-linux-app-native.sh', 'rlport/upstream-lock.json', 'rlport/wine-linux-lock.json') }}-legacydxmt
+      - name: Build legacydxmt from source
+        if: steps.legacydxmt.outputs.cache-hit != 'true'
+        run: bash rlport/tools/build-linux-app-native.sh legacydxmt
+      - name: Verify legacydxmt archives
+        run: bash rlport/tools/build-linux-app-native.sh verify-legacydxmt
+      - uses: actions/cache/save@v4
+        if: steps.legacydxmt.outputs.cache-hit != 'true'
+        with:
+          path: |
+            madeira-linux/app/Madeira/libdxmt_combined.a
+          key: rlport-linux-app-v1-${{ steps.sdk.outputs.key }}-${{ hashFiles('rlport/tools/build-linux-app-native.sh', 'rlport/upstream-lock.json', 'rlport/wine-linux-lock.json') }}-legacydxmt
+      - name: Compile actual iOS application (link validation only)
+        run: bash rlport/tools/build-linux-app-native.sh link
+      - name: Report remaining runtime packaging requirements
+        run: |
+          echo 'Native app linked. Guest runtime provenance and proprietary-resource exclusion still require validation before an IPA may be published.' >> "$GITHUB_STEP_SUMMARY"
