@@ -62,7 +62,8 @@ objc_link_args = ['-target', 'arm64-apple-ios17.4']
 CROSS
     python3 -m venv "$work/render-venv"
     python3="$work/render-venv/bin/python"
-    "$python3" -m pip install meson==1.9.1 Mako==1.3.10
+    "$python3" -m pip install meson==1.9.1 Mako==1.3.10 PyYAML==6.0.3
+    "$python3" -c 'import yaml, mako'
     meson setup "$render/epoxy-ios" "$work/libepoxy" --cross-file "$render/ios.cross" --prefix "$prefix" --libdir lib --buildtype release --default-library static --wrap-mode nodownload -Dglx=no -Degl=no -Dx11=false -Dtests=false
     meson compile -C "$render/epoxy-ios" -j "$jobs"
     meson install -C "$render/epoxy-ios" --no-rebuild
