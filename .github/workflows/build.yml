@@ -646,20 +646,7 @@ jobs:
           binary=linux-core/ObeliskCore.framework/ObeliskCore
           test -s "$binary"
           test "$(xcrun lipo -archs "$binary")" = arm64
-          xcrun vtool -show-build "$binary" | grep -E 'platform IOS      - uses: actions/cache/save@v4
-        if: inputs.stage == 'linux-render' && steps.linux_core.outputs.cache-hit != 'true'
-        with:
-          path: linux-core/ObeliskCore.framework
-          key: rlport-render-v1-${{ steps.linux_sdk.outputs.key }}-${{ hashFiles('rlport/tools/build-linux-render.sh', 'rlport/wine-linux-lock.json', 'rlport/tools/build-wine-linux.sh') }}-core
-      - name: Record renderer scope
-        if: inputs.stage == 'linux-render'
-        run: |
-          echo 'Neptune renderer and ObeliskCore verified; DXMTNative, guest runtime and IPA are not validated.' >> "$GITHUB_STEP_SUMMARY"
-      - name: Record scope
-        if: inputs.stage != 'linux-render'
-        run: |
-          echo 'Wine Linux source preparation / core archives only. Renderer, ObeliskCore, guest runtime and final IPA not validated.' >> "$GITHUB_STEP_SUMMARY"
-
+          xcrun vtool -show-build "$binary" | grep -E 'platform IOS$'
           # Ignore blank separators in the upstream list, not missing or additional symbols.
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
