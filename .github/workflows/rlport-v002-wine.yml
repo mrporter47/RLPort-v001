@@ -166,10 +166,16 @@ jobs:
           # tree. A full host build also compiles the iOS-only unix sources
           # for macOS, and one failure there used to stop make before widl.
           N=$(sysctl -n hw.ncpu)
-          { make -j"$N" __tools__ && make -j"$N" include; } > "$GITHUB_WORKSPACE/wine-native-make.log" 2>&1 || { tail -n 80 "$GITHUB_WORKSPACE/wine-native-make.log"; exit 1; }
+          # makedep.c emits __tooldeps__ (not __tools__) and explicit PROGRAMS targets.
+          targets=(tools/widl/widl tools/wrc/wrc tools/wmc/wmc tools/winebuild/winebuild tools/winegcc/winegcc tools/make_xftmpl)
+          grep -q '^__tooldeps__:' Makefile
+          make -n "${targets[@]}" > "$GITHUB_WORKSPACE/wine-native-plan.log" 2>&1 || { tail -n 80 "$GITHUB_WORKSPACE/wine-native-plan.log"; exit 1; }
+          make -j"$N" "${targets[@]}" > "$GITHUB_WORKSPACE/wine-native-make.log" 2>&1 || { tail -n 80 "$GITHUB_WORKSPACE/wine-native-make.log"; exit 1; }
       - name: Verify native build tools
         run: |
-          test -x wine/build-native/tools/widl/widl || { tail -n 60 wine-native-configure.log wine-native-make.log; exit 1; }
+          for tool in widl/widl wrc/wrc wmc/wmc winebuild/winebuild winegcc/winegcc make_xftmpl; do
+            test -x "wine/build-native/tools/$tool" || { echo "::error::Missing native generator $tool"; exit 1; }
+          done
       - name: Cache verified host tools separately
         if: steps.native-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -198,8 +204,33 @@ jobs:
       - name: Generate cross-tree headers and patch config.h for iOS SDK
         shell: bash
         run: |
-          make -C wine/build-macos include -j"$(sysctl -n hw.ncpu)" > "$GITHUB_WORKSPACE/make-include.log" 2>&1 || true
-          cp -n wine/build-native/include/*.h wine/build-macos/include/ 2>/dev/null || true
+          # Extract actual generated header targets with recipes from makedep's
+          # Makefile; plain "include" is a directory, not a build target.
+          (
+            cd wine/build-macos
+            python3 - <<'PY'
+          import pathlib, re
+          rows = pathlib.Path("Makefile").read_text().replace("\\\n", " ").splitlines()
+          headers = set()
+          for i, row in enumerate(rows[:-1]):
+              if row.startswith((" ", "\t", "#")) or ":" not in row:
+                  continue
+              if not rows[i+1].startswith("\t"):
+                  continue
+              for target in row.split(":", 1)[0].split():
+                  if re.fullmatch(r"include/[A-Za-z0-9_./+-]+\.h", target):
+                      headers.add(target)
+          for header in ("include/dwrite.h", "include/mfobjects.h"):
+              if header not in headers:
+                  raise SystemExit(f"Missing generated rule: {header}")
+          print(f"Found {len(headers)} generated header targets")
+          pathlib.Path("rlport-header-targets.txt").write_text("\n".join(sorted(headers)) + "\n")
+          PY
+            targets=()
+            while IFS= read -r target; do targets+=("$target"); done < rlport-header-targets.txt
+            make -n "${targets[@]}" > "$GITHUB_WORKSPACE/wine-headers-plan.log" 2>&1 || { tail -n 80 "$GITHUB_WORKSPACE/wine-headers-plan.log"; exit 1; }
+            make -j"$(sysctl -n hw.ncpu)" "${targets[@]}" > "$GITHUB_WORKSPACE/make-include.log" 2>&1 || { tail -n 80 "$GITHUB_WORKSPACE/make-include.log"; exit 1; }
+          )
           CFG=wine/build-macos/include/config.h
           {
             echo ""
@@ -402,6 +433,6 @@ jobs:
       - name: Report compilation errors
         if: failure()
         run: |
-          for f in wine-native-configure.log wine-native-make.log wine-configure.log make-include.log ntdll.log wineserver.log win32u.log; do
+          for f in wine-native-configure.log wine-native-plan.log wine-native-make.log wine-configure.log wine-headers-plan.log make-include.log ntdll.log wineserver.log win32u.log; do
             if [ -f "$f" ]; then echo "=== $f ==="; tail -n 35 "$f"; fi
           done
