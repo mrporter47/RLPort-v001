@@ -24,7 +24,7 @@ jobs:
           set -euo pipefail
           for i in $(seq 1 140); do
             ready=0
-            for run in 51249171067 51221488681; do
+            for run in 51253036113 51221488681; do
               data="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run")"
               test "$(jq -r .head_branch <<< "$data")" = rlport-v002
               status="$(jq -r .status <<< "$data")"
