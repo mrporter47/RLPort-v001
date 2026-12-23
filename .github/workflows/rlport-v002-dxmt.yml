@@ -26,6 +26,7 @@ jobs:
             /tools/
             /tests/host/
             /madeira-d3d12/
+            /research/remote-metal/
             /app/Madeira/d3d12/
       - uses: actions/checkout@v4
         with:
