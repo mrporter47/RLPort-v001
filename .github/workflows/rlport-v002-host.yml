@@ -1,0 +1,267 @@
+name: RLPort 0.0.2 — iOS host compilation
+on:
+  push:
+    branches: [rlport-v002]
+    paths:
+      - .github/workflows/rlport-v002-host.yml
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rlport-v002-host
+  cancel-in-progress: false
+jobs:
+  dependency-gate:
+    if: github.repository == 'mrporter47/RLPort-v001' && !github.event.repository.private
+    runs-on: ubuntu-latest
+    timeout-minutes: 145
+    steps:
+      - name: Wait for the two exact dependency builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 140); do
+            ready=0
+            for run in 51221407243 51221488681; do
+              data="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run")"
+              test "$(jq -r .head_branch <<< "$data")" = rlport-v002
+              status="$(jq -r .status <<< "$data")"
+              conclusion="$(jq -r .conclusion <<< "$data")"
+              echo "$run: $status / $conclusion"
+              if [ "$status" = completed ]; then
+                test "$conclusion" = success || { echo "::error::Dependency $run failed; no host build started"; exit 1; }
+                ready=$((ready+1))
+              fi
+            done
+            if [ "$ready" = 2 ]; then exit 0; fi
+            sleep 60
+          done
+          exit 1
+  ios-host:
+    needs: dependency-gate
+    if: github.repository == 'mrporter47/RLPort-v001' && !github.event.repository.private
+    runs-on: macos-26-intel
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: MrBouza/bcd-games
+          ref: 14952bb1a83d10d1e9853070aa4fe62d3d8b24e3
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /app/
+            /research/remote-metal/
+            /build/
+            /tools/
+            /COPYING
+            /LICENSE-EXCEPTION.md
+            /LICENSE-BCD.md
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: rlport
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /rlport-v002/
+            /tools/build_rlport_v002_host.sh
+      - uses: actions/checkout@v4
+        with:
+          repository: ssig33/bcd-fex
+          ref: c2c6997d2397f450aa7837411fe08adf8fbabcba
+          path: FEX
+          persist-credentials: false
+          submodules: recursive
+      - name: Confirm source and compute exact cache keys
+        id: key
+        run: |
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = 14952bb1a83d10d1e9853070aa4fe62d3d8b24e3
+          test "$(git -C FEX rev-parse HEAD)" = c2c6997d2397f450aa7837411fe08adf8fbabcba
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          key="$(printf '%s\n' "$(xcodebuild -version)" "$(xcrun --sdk iphoneos --show-sdk-version)" | shasum -a 256 | cut -d ' ' -f 1)"
+          fexkey="$(printf '%s\n' "$(xcodebuild -version)" "$(xcrun --sdk iphoneos --show-sdk-version)" "$(shasum -a 256 tools/patch-fex-ios-probes.py | cut -d ' ' -f 1)" | shasum -a 256 | cut -d ' ' -f 1)"
+          echo "base=rlport-v002-support-14952bb-intel-${key}-v1" >> "$GITHUB_OUTPUT"
+          echo "wine=rlport-v002-wine-c605989-14952bb-intel-${key}-v1" >> "$GITHUB_OUTPUT"
+          echo "dxmt=rlport-v002-dxmt-55cecd9-14952bb-intel-${key}-v1" >> "$GITHUB_OUTPUT"
+          echo "fex=rlport-v002-fex-ios-intel-c2c6997-${fexkey}-v1" >> "$GITHUB_OUTPUT"
+      - name: Restore verified FEX
+        uses: actions/cache/restore@v4
+        with:
+          path: FEX/build-ios
+          key: ${{ steps.key.outputs.fex }}
+          fail-on-cache-miss: true
+      - name: Restore verified GnuTLS
+        uses: actions/cache/restore@v4
+        with:
+          path: toolchains/gnutls-ios
+          key: ${{ steps.key.outputs.base }}-gnutls
+          fail-on-cache-miss: true
+      - name: Restore verified FFmpeg
+        uses: actions/cache/restore@v4
+        with:
+          path: toolchains/ffmpeg-ios
+          key: ${{ steps.key.outputs.base }}-ffmpeg
+          fail-on-cache-miss: true
+      - name: Restore verified FreeType
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build/freetype-ios/build/libfreetype.a
+            build/freetype-ios/build/rlport.sha256
+            build/freetype-ios/build/include
+            research/freetype/include
+          key: ${{ steps.key.outputs.base }}-freetype
+          fail-on-cache-miss: true
+      - name: Restore verified rppairing
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            app/Madeira/libmadeira_rppairing.a
+            app/Madeira/libmadeira_rppairing.sha256
+            app/Madeira/legal/LICENSES-rppairing-crates.txt
+          key: ${{ steps.key.outputs.base }}-rppairing
+          fail-on-cache-miss: true
+      - name: Restore verified Wine
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            app/Madeira/libntdll_unix.a
+            app/Madeira/libwineserver.a
+            app/Madeira/libwin32u_unix.a
+            app/Madeira/rlport-wine.sha256
+            wine/build-macos/include
+          key: ${{ steps.key.outputs.wine }}
+          fail-on-cache-miss: true
+      - name: Restore verified DXMT
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            app/Madeira/libdxmt_combined.a
+            app/Madeira/rlport-dxmt.sha256
+          key: ${{ steps.key.outputs.dxmt }}
+          fail-on-cache-miss: true
+      - name: Validate cache hashes and stage static libraries
+        run: |
+          (cd FEX/build-ios && shasum -a 256 -c rlport-archives.sha256)
+          (cd toolchains/gnutls-ios && shasum -a 256 -c rlport.sha256)
+          (cd toolchains/ffmpeg-ios && shasum -a 256 -c rlport.sha256)
+          (cd build/freetype-ios/build && shasum -a 256 -c rlport.sha256)
+          (cd app/Madeira && shasum -a 256 -c libmadeira_rppairing.sha256 && shasum -a 256 -c rlport-wine.sha256 && shasum -a 256 -c rlport-dxmt.sha256)
+          for f in libgmp libgnutls libhogweed libnettle; do cp "toolchains/gnutls-ios/lib/$f.a" app/Madeira/; done
+          for f in libavformat libavcodec libswresample libavutil; do cp "toolchains/ffmpeg-ios/lib/$f.a" app/Madeira/; done
+          for f in app/Madeira/*.a; do xcrun lipo "$f" -verify_arch arm64; done
+      - name: Apply the pinned FEX compatibility probe patch
+        run: python3 tools/patch-fex-ios-probes.py
+      - name: Apply verified RLPort source changes
+        run: |
+          python3 rlport/rlport-v002/apply_rlport.py .
+          python3 rlport/rlport-v002/test_source.py .
+      - name: Prepare host-only archive resources
+        run: |
+          # The final package is assembled privately with the user's original
+          # IPA; every listed resource was verified present in that IPA.
+          # Omit only missing resource references from this temporary Xcode
+          # checkout, not the final package; keep real source and link inputs.
+          python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("app/Madeira.xcodeproj/project.pbxproj")
+          s = p.read_text()
+          for name in ["nls","fonts-ja","aarch64-windows","legal","arm64ec-windows","i386-windows","compat","gl","vulkan","d3d12","x86_64-vcruntime","soundfont","prefix-template.tar.gz","cacert.pem","recommendations.json","compatibility.json","compatibility.json.sig","BCDThemes.json","madeira-jit.js","Madeira JIT.shortcut"]:
+              if (pathlib.Path("app/Madeira") / name).exists():
+                  continue
+              pattern = r"(?m)^\s+[A-F0-9]+ /\* " + re.escape(name) + r" in Resources \*/,\n"
+              s,n = re.subn(pattern,"\n",s)
+              if n != 1: raise SystemExit(f"Resource reference mismatch for {name}: {n}")
+              print("Final IPA restores original resource:",name)
+          p.write_text(s)
+          PY
+          mkdir -p app/Madeira/licenses
+      - name: Archive real iOS executable
+        shell: bash
+        run: |
+          set +e
+          bash rlport/tools/build_rlport_v002_host.sh . build-out/Madeira.xcarchive > archive.log 2>&1
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            grep -E "error:|Undefined symbol|^ld: |symbol\(s\) not found|duplicate symbol" archive.log | tail -n 70
+            tail -n 45 archive.log
+          fi
+          exit "$rc"
+      - name: Verify the macdrv symbols DXMT resolves at runtime
+        shell: bash
+        run: |
+          set +e
+          BIN=$(find build-out/Madeira.xcarchive -type f -path "*/Madeira.app/Madeira" | head -1)
+          if [ -z "$BIN" ]; then
+            echo "::warning::app binary not found in the archive -- skipping export check"
+            exit 0
+          fi
+          echo "binary: $BIN"
+          xcrun dyld_info -exports "$BIN" > exports.txt 2>&1
+          # Show that the tool produced a listing at all. Reading "MISS" off an
+          # exports.txt that actually holds an error message would look exactly
+          # like a stripped symbol, and the whole point of this step is to tell
+          # those two apart.
+          echo "-- dyld_info output: $(wc -l < exports.txt | tr -d ' ') lines --"
+          head -5 exports.txt
+          # Did the setting reach the link at all? Two rounds were lost to
+          # flags that silently never arrived.
+          echo "-- did the linker see the export list? --"
+          grep -c "madeira-exports\|exported_symbol" archive.log 2>/dev/null \
+            | sed "s/^/  archive.log mentions it this many times: /"
+          echo "-- are the definitions even in the binary? (nm) --"
+          nm -gU "$BIN" 2>&1 | grep -i "macdrv\|win_data" | head -10 \
+            || echo "  (nm finds no macdrv symbol -- they are not in the binary at all)"
+          echo "-- every macdrv symbol in the export trie --"
+          grep -i "macdrv\|win_data" exports.txt | head -20
+          MISSING=""
+          for sym in macdrv_functions get_win_data release_win_data \
+                     macdrv_view_create_metal_view macdrv_view_get_metal_layer \
+                     macdrv_view_release_metal_view; do
+            if grep -qE "_$sym\$" exports.txt; then
+              echo "  OK   $sym"
+            else
+              echo "  MISS $sym"; MISSING="$MISSING $sym"
+            fi
+          done
+          if [ -n "$MISSING" ]; then
+            echo "::error::main binary does not export ::$MISSING -- DXMT's dlsym will fail and every D3D11 title renders black"
+            # Was a warning while the cause was unknown. Now that a build with
+            # all six renders, shipping one without them is a regression, and
+            # its only symptom is a black screen that says nothing -- three
+            # days were spent reaching that conclusion once.
+            exit 1
+          else
+            echo "::notice::all six macdrv symbols are exported"
+          fi
+      - name: Verify and stage only newly built host files
+        run: |
+          APP=build-out/Madeira.xcarchive/Products/Applications/Madeira.app
+          xcrun lipo "$APP/Madeira" -verify_arch arm64
+          python3 - "$APP" <<'PY'
+          import pathlib, plistlib, sys
+          p=pathlib.Path(sys.argv[1])
+          info=plistlib.loads((p/"Info.plist").read_bytes())
+          assert info["CFBundleIdentifier"]=="com.thebcd69.bcd", info["CFBundleIdentifier"]
+          assert info["CFBundleShortVersionString"]=="0.0.2", info["CFBundleShortVersionString"]
+          assert info["CFBundleVersion"]=="1009", info["CFBundleVersion"]
+          assert info["CFBundleDisplayName"]=="RLPort"
+          binary=(p/"Madeira").read_bytes()
+          assert all(x in binary for x in (b"rlport-linux-start",b"rlport-linux-manual"))
+          assert (p/"Assets.car").stat().st_size
+          PY
+          mkdir -p compiled-host
+          cp "$APP/Madeira" "$APP/Info.plist" "$APP/Assets.car" "$APP"/AppIcon*.png compiled-host/
+          (cd compiled-host && shasum -a 256 Madeira Info.plist Assets.car AppIcon*.png > SHA256SUMS)
+      - name: Upload only compiled host for private IPA assembly
+        uses: actions/upload-artifact@v4
+        with:
+          name: RLPort-0.0.2-compiled-host
+          path: compiled-host/
+          if-no-files-found: error
+          retention-days: 3
