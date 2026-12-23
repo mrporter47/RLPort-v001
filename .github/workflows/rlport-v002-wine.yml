@@ -1,0 +1,378 @@
+name: RLPort 0.0.2 — Wine host archives
+on:
+  push:
+    branches: [rlport-v002]
+    paths:
+      - .github/workflows/rlport-v002-wine.yml
+permissions:
+  contents: read
+concurrency:
+  group: rlport-v002-wine
+  cancel-in-progress: false
+jobs:
+  wine-ios:
+    if: github.repository == 'mrporter47/RLPort-v001' && !github.event.repository.private
+    runs-on: macos-26-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: MrBouza/bcd-games
+          ref: 14952bb1a83d10d1e9853070aa4fe62d3d8b24e3
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /build/
+            /tools/
+            /tests/host/
+      - uses: actions/checkout@v4
+        with:
+          repository: ssig33/bcd-wine
+          ref: c605989025d7ac92d5e561b667eb2a735afc451d
+          path: wine
+          persist-credentials: false
+      - name: Verify source and select preinstalled tools
+        id: key
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = 14952bb1a83d10d1e9853070aa4fe62d3d8b24e3
+          test "$(git -C wine rev-parse HEAD)" = c605989025d7ac92d5e561b667eb2a735afc451d
+          for p in /usr/local/opt/bison/bin /usr/local/opt/llvm/bin /usr/local/opt/llvm@20/bin /usr/local/opt/llvm@21/bin /usr/local/opt/lld/bin; do
+            if [ -d "$p" ]; then export PATH="$p:$PATH"; echo "$p" >> "$GITHUB_PATH"; fi
+          done
+          bison --version
+          command -v llvm-objcopy
+          command -v flex
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          mkdir -p app/Madeira
+          key="$(printf '%s\n' "$(xcodebuild -version)" "$(xcrun --sdk iphoneos --show-sdk-version)" | shasum -a 256 | cut -d ' ' -f 1)"
+          echo "base=rlport-v002-support-14952bb-intel-${key}-v1" >> "$GITHUB_OUTPUT"
+          echo "wine=rlport-v002-wine-c605989-14952bb-intel-${key}-v1" >> "$GITHUB_OUTPUT"
+      - name: Restore validated GnuTLS
+        uses: actions/cache/restore@v4
+        with:
+          path: toolchains/gnutls-ios
+          key: ${{ steps.key.outputs.base }}-gnutls
+          fail-on-cache-miss: true
+      - name: Restore validated FFmpeg
+        uses: actions/cache/restore@v4
+        with:
+          path: toolchains/ffmpeg-ios
+          key: ${{ steps.key.outputs.base }}-ffmpeg
+          fail-on-cache-miss: true
+      - name: Restore validated FreeType
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build/freetype-ios/build/libfreetype.a
+            build/freetype-ios/build/rlport.sha256
+            build/freetype-ios/build/include
+            research/freetype/include
+          key: ${{ steps.key.outputs.base }}-freetype
+          fail-on-cache-miss: true
+      - name: Validate restored dependencies
+        run: |
+          (cd toolchains/gnutls-ios && shasum -a 256 -c rlport.sha256)
+          (cd toolchains/ffmpeg-ios && shasum -a 256 -c rlport.sha256)
+          (cd build/freetype-ios/build && shasum -a 256 -c rlport.sha256)
+          for f in toolchains/gnutls-ios/lib/*.a toolchains/ffmpeg-ios/lib/*.a build/freetype-ios/build/libfreetype.a; do
+            xcrun lipo "$f" -verify_arch arm64
+          done
+      - name: Work around wine's uncommitted arm64ec_x64_export_iat.c
+        shell: bash
+        run: |
+          F=wine/dlls/ntdll/arm64ec_x64_export_iat.c
+          if [ -f "$F" ]; then
+            echo "::notice::$F is present upstream now -- this step can go"
+          else
+            printf '/* placeholder: see build-ipa.yml; PE-side only, never compiled here */\n' > "$F"
+            echo "::warning::$F missing from the wine fork -- empty placeholder written for makedep"
+          fi
+          # dlls/ntdll/unix/sync.c includes build/madeira_cfg.h BEFORE config.h,
+          # on purpose (ml1122: Wine's headers ban strncpy by macro). makedep
+          # treats that ordering as fatal, so configure never writes a
+          # Makefile. Upstream builds from a long-configured tree and never
+          # meets it. Make that one sanity check a warning.
+          MD=wine/tools/makedep.c
+          python3 - "$MD" <<'PYEOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+          old = 'fatal_error( "%s must be included before other headers\\n", file->name );'
+          new = ('fprintf( stderr, "%s:%d: warning: %s must be included before other headers '
+                 '(madeira-bcd CI: not fatal)\\n", input_file_name, input_line, file->name );')
+          if new in s:
+              print("makedep: already patched")
+          elif s.count(old) == 1:
+              open(p, "w").write(s.replace(old, new))
+              print("makedep: config.h ordering check is now a warning")
+          else:
+              print("::error::makedep.c anchor not found -- wine moved, review this step")
+              sys.exit(1)
+          # The WoW64 series' wine (125hz pr/wow64-core) includes Madeira's
+          # iOS shim headers (ios_fastsync.h, ios_srv_stats.h, ...) by bare
+          # name; the iOS builds find them with -I build/ntdll-unix/shims,
+          # makedep does not and stops configure. They are outside the tree
+          # like a system header, so skip them the way makedep skips those.
+          s = open(p).read()
+          old = '    if (make->external) return NULL; /* ignore missing files in external libs */\n'
+          new = old + ('    if (!strncmp( source->name, "ios_", 4 )) return NULL;  '
+                       '/* madeira-bcd CI: build/ntdll-unix/shims */\n')
+          if new in s:
+              print("makedep: ios_* shims already skipped")
+          elif s.count(old) == 1:
+              open(p, "w").write(s.replace(old, new))
+              print("makedep: missing ios_* shim headers are skipped")
+          else:
+              print("::error::makedep.c external-lib anchor not found -- wine moved, review this step")
+              sys.exit(1)
+          PYEOF
+      - name: "Build native wine (for host-side tools: widl/wrc/wmc)"
+        run: |
+          cd wine
+          mkdir -p build-native
+          cd build-native
+          # LOCAL (x86_64 Mac): an x86_64 host's configure defaults to a 32-bit Wine,
+          # which macOS cannot build ("gcc -m32 works... no"); arm64 hosts are 64-bit.
+          W64=""; [ "$(uname -m)" = x86_64 ] && W64=--enable-win64
+          ../configure $W64 > "$GITHUB_WORKSPACE/wine-native-configure.log" 2>&1 || true
+          # Only the host tools and the generated headers are used from this
+          # tree. A full host build also compiles the iOS-only unix sources
+          # for macOS, and one failure there used to stop make before widl.
+          N=$(sysctl -n hw.ncpu)
+          { make -j"$N" __tools__ && make -j"$N" include; } > "$GITHUB_WORKSPACE/wine-native-make.log" 2>&1 \
+            || make -k -j"$N" >> "$GITHUB_WORKSPACE/wine-native-make.log" 2>&1 || true
+      - name: Verify native build tools
+        run: |
+          test -x wine/build-native/tools/widl/widl || { tail -n 60 wine-native-configure.log wine-native-make.log; exit 1; }
+      - name: Configure wine (build-macos, cross)
+        run: |
+          cd wine
+          mkdir -p build-macos
+          cd build-macos
+          ../configure --enable-win64 --disable-tests \
+            CC="xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0" \
+            CROSSCC="xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0" \
+            --host=aarch64-apple-darwin --build=x86_64-apple-darwin \
+            --with-wine-tools="$GITHUB_WORKSPACE/wine/build-native" \
+            --without-freetype --without-fontconfig \
+            --without-x --without-opengl --without-vulkan \
+            --without-gnutls --without-pcsclite --without-usb \
+            --without-v4l2 --without-gphoto --without-inotify \
+            --without-sane --without-pulse --without-alsa --without-oss \
+            --without-capi --without-cups --without-krb5 --without-ldap \
+            --without-netapi --without-sdl --without-udev --without-unwind \
+            > "$GITHUB_WORKSPACE/wine-configure.log" 2>&1 || true
+      - name: Generate cross-tree headers and patch config.h for iOS SDK
+        shell: bash
+        run: |
+          make -C wine/build-macos include -j"$(sysctl -n hw.ncpu)" > "$GITHUB_WORKSPACE/make-include.log" 2>&1 || true
+          cp -n wine/build-native/include/*.h wine/build-macos/include/ 2>/dev/null || true
+          CFG=wine/build-macos/include/config.h
+          {
+            echo ""
+            echo "/* iOS SDK fixups appended by CI */"
+            echo "#undef HAVE_GETATTRLIST"
+            echo "/* pipe2() is new in iOS 27's libc: with the iOS 27 SDK configure finds it, the app"
+            echo " * imports it weakly, and on iOS 26 and older the call goes to address 0 and every game"
+            echo " * launch crashes in server_pipe (0.1.682, iPadOS 26.6.2 crash reports). The app runs"
+            echo " * on iOS 18 and later: use pipe() + FD_CLOEXEC, as Wine does without pipe2. */"
+            echo "#undef HAVE_PIPE2"
+            echo "#ifndef D_TAPE"
+            echo "#define D_TAPE 1"
+            echo "#endif"
+            echo "#ifndef D_DISK"
+            echo "#define D_DISK 2"
+            echo "#endif"
+            echo "#ifndef D_TTY"
+            echo "#define D_TTY 3"
+            echo "#endif"
+            echo ""
+            echo "/* Wine configure runs --without-gnutls here (the host has no"
+            echo " * gnutls for the iOS sysroot), so config.h defines neither of"
+            echo " * these. But dlls/bcrypt/gnutls.c is wrapped head-to-toe in"
+            echo " * #ifdef HAVE_GNUTLS_CIPHER_INIT and dlls/secur32/schannel_gnutls.c"
+            echo " * in #ifdef SONAME_LIBGNUTLS -- undefined, both compile to an"
+            echo " * EMPTY object, __wine_unix_call_funcs is never emitted, and the"
+            echo " * app link dies on _bcrypt_unix_call_funcs / _secur32_unix_call_funcs."
+            echo " * We link toolchains/gnutls-ios statically and ios_gnutls_shim.h"
+            echo " * rewrites dlopen/dlsym onto a static symtab, so the soname string"
+            echo " * is only ever pattern-matched, never actually dlopen()ed. */"
+            echo "#ifndef SONAME_LIBGNUTLS"
+            echo "#define SONAME_LIBGNUTLS \"libgnutls.so.30\""
+            echo "#endif"
+            echo "#ifndef HAVE_GNUTLS_CIPHER_INIT"
+            echo "#define HAVE_GNUTLS_CIPHER_INIT 1"
+            echo "#endif"
+          } >> "$CFG"
+          if [ -f wine/build-macos/include/dwrite.h ]; then
+            echo "::notice::dwrite.h present in cross tree"
+          else
+            echo "::error::dwrite.h STILL MISSING"
+            LS=$(ls wine/build-native/include/ 2>&1 | head -40 | python3 -c "import sys; print('%0A'.join(sys.stdin.read().splitlines()))")
+            echo "::error::native include dir :: $LS"
+            T=$(tail -n 20 "$GITHUB_WORKSPACE/make-include.log" 2>/dev/null | python3 -c "import sys; print('%0A'.join(sys.stdin.read().splitlines()))")
+            echo "::error::make include tail :: $T"
+          fi
+      - name: Verify generated cross headers
+        run: |
+          test -s wine/build-macos/include/config.h
+          test -s wine/build-macos/include/dwrite.h
+          test -s wine/build-macos/include/mfobjects.h
+      - name: Check and patch Vulkan for 32-bit programs
+        run: |
+          python3 tests/host/check-vulkan-wow64.py --require-wine
+          python3 tools/patch-wine-vulkan-wow64.py
+          grep -q wine_vk_client_ptr wine/dlls/winevulkan/vulkan_thunks.c
+          grep -q host_alloc wine/dlls/win32u/vulkan.c
+      - name: Build ntdll-unix
+        # Keep going so one run reports every broken stage (and caches FEX and
+        # LLVM). "Verify all linked archives exist" still fails the job before
+        # anything is archived if this produced no library.
+        run: bash build/ntdll-unix/build.sh 2>&1 | tee "$GITHUB_WORKSPACE/ntdll.log"; exit ${PIPESTATUS[0]}
+      - name: Verify ntdll-unix exports the crypto call tables
+        shell: bash
+        run: |
+          set +e
+          OBJ=build/ntdll-unix/obj
+          # nm's own flags do the filtering -- -g external, -U defined-only --
+          # so match on the symbol name alone. Anchoring the whole line
+          # against "addr TYPE _name" is what made this check report every
+          # table missing even when the objects plainly defined them: the
+          # archive-member output format does not match that shape.
+          nm -gU app/Madeira/libntdll_unix.a 2>/dev/null \
+            | awk '{print $NF}' | sort -u > defined-syms.txt
+          echo "defined external symbols in libntdll_unix.a: $(wc -l < defined-syms.txt | tr -d ' ')"
+          MISSING=""
+          for s in bcrypt_unix_call_funcs secur32_unix_call_funcs crypt32_unix_call_funcs \
+                   ws2_32_unix_call_funcs dwrite_unix_call_funcs winedmo_unix_call_funcs \
+                   opengl32_unix_call_funcs opengl32_unix_call_wow64_funcs winevulkan_unix_call_funcs winevulkan_unix_call_wow64_funcs; do
+            if grep -qx "_$s" defined-syms.txt; then
+              echo "  OK   $s (defined)"
+            else
+              echo "  MISS $s"; MISSING="$MISSING $s"
+            fi
+          done
+          echo "-- object sizes (an empty object means its #ifdef guard was off) --"
+          for o in ws2_32_unixlib bcrypt_unixlib secur32_unixlib crypt32_unixlib dwrite_unixlib winedmo_unixlib opengl32_wgl opengl32_thunks winevulkan_vulkan winevulkan_thunks; do
+            if [ -f "$OBJ/$o.o" ]; then
+              printf '  %-18s %8s bytes, %s external defs\n' "$o" \
+                "$(wc -c < "$OBJ/$o.o" | tr -d ' ')" \
+                "$(nm -gU "$OBJ/$o.o" 2>/dev/null | wc -l | tr -d ' ')"
+            else
+              echo "  $o.o ABSENT"
+            fi
+          done
+          if [ -n "$MISSING" ]; then
+            echo "-- raw nm shape for bcrypt_unixlib.o --"
+            nm -gU "$OBJ/bcrypt_unixlib.o" 2>&1 | head -5 | cat -A | head -5
+            echo "::error::libntdll_unix.a defines none of ::$MISSING"
+            for o in bcrypt_unixlib secur32_unixlib crypt32_unixlib; do
+              if [ -s "$OBJ/$o.err" ]; then
+                E=$(grep -m4 -B1 -A4 "error:" "$OBJ/$o.err" | head -c 1500 | python3 -c "import sys; print('%0A'.join(sys.stdin.read().splitlines()))")
+                echo "::error::$o compile errors :: $E"
+              fi
+            done
+            exit 1
+          fi
+      - name: Patch wineserver thread priorities (keep pthread QoS)
+        run: python3 tools/patch-wine-thread-qos.py
+      - name: Patch the wineserver's cancel_process_async (keep the async alive while it is cancelled)
+        run: |
+          python3 tests/host/check-wineserver-async-cancel.py
+          python3 tools/patch-wineserver-async-cancel.py wine
+      - name: Build base libwineserver.a from wine/server sources
+        shell: bash
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          BD="$GITHUB_WORKSPACE/build/wineserver"
+          OBJ="$BD/obj"
+          mkdir -p "$OBJ/base"
+          FLAGS=(-arch arm64 -isysroot "$SDK" -miphoneos-version-min=17.0 -O2
+            -I"$GITHUB_WORKSPACE/wine/include" -I"$GITHUB_WORKSPACE/wine/include/wine"
+            -I"$GITHUB_WORKSPACE/wine/build-macos/include"
+            -I"$BD" -I"$GITHUB_WORKSPACE/wine/server"
+            -I"$GITHUB_WORKSPACE/build/ntdll-unix/shims"
+            -include "$BD/config_ios.h" -include stdarg.h
+            -include "$BD/unicode_fix.h" -include "$BD/wineserver_ios_kill.h"
+            -DBINDIR=\"/usr/local/bin\" -DDATADIR=\"/usr/local/share\"
+            -D__WINESRC__ -DWINE_IOS=1 -Dmain=wineserver_main
+            -Wno-implicit-function-declaration)
+          OK=0; BAD=0; BADLIST=""
+          for src in "$GITHUB_WORKSPACE"/wine/server/*.c; do
+            n=$(basename "$src" .c)
+            if xcrun -sdk iphoneos clang "${FLAGS[@]}" -c "$src" -o "$OBJ/base/$n.o" 2>"$OBJ/base/$n.err"; then
+              OK=$((OK+1))
+            else
+              BAD=$((BAD+1)); BADLIST="$BADLIST $n"
+            fi
+          done
+          echo "base compile: $OK ok, $BAD failed:$BADLIST"
+          echo "::notice::base wineserver compile :: $OK ok, $BAD failed:$BADLIST"
+          ar rcs "$OBJ/libwineserver.a" "$OBJ"/base/*.o
+          echo "::notice::base libwineserver.a $(wc -c < "$OBJ/libwineserver.a" | tr -d ' ') bytes"
+          # surface the first few real failures so we can judge if any matter
+          M=0
+          for f in $(grep -rl "error:" "$OBJ/base" --include="*.err" 2>/dev/null | head -3); do
+            M=$((M+1))
+            MSG=$(grep -m3 -A3 "error:" "$f" | head -c 1200 | python3 -c "import sys; print('%0A'.join(sys.stdin.read().splitlines()))")
+            echo "::error::base compile error in $f :: $MSG"
+          done
+      - name: Patch Wine wineserver send-port cache
+        run: python3 tools/patch-wine-wineserver-sendport-cache.py wine
+      - name: Build wineserver
+        # Keep going so one run reports every broken stage (and caches FEX and
+        # LLVM). "Verify all linked archives exist" still fails the job before
+        # anything is archived if this produced no library.
+        run: bash build/wineserver/build.sh 2>&1 | tee "$GITHUB_WORKSPACE/wineserver.log"; exit ${PIPESTATUS[0]}
+      - name: Patch Wine's win32u Vulkan present (Windows Vulkan)
+        run: |
+          python3 tools/patch-wine-vulkan-suboptimal.py
+          grep -q MADEIRA_VK_HOST_SUBOPTIMAL wine/dlls/win32u/vulkan.c
+      - name: Check and patch Wine's win32u Vulkan present (frame ring)
+        run: |
+          python3 tests/host/check-vk-present-ring.py --require-wine
+          python3 tools/patch-wine-vulkan-frame-ring.py
+          grep -q "madeira-bcd frame ring (Vulkan)" wine/dlls/win32u/vulkan.c
+      - name: Check and patch Wine's win32u Vulkan present (frame-rate limit)
+        run: |
+          python3 tests/host/check-vk-fps-cap.py --require-wine
+          python3 tools/patch-wine-vulkan-fps-cap.py
+          grep -q "madeira-bcd fps cap (Vulkan)" wine/dlls/win32u/vulkan.c
+      - name: Patch Wine's win32u NtGdiEnumFonts (a face name that does not fit)
+        run: |
+          python3 tests/host/check-wine-enumfonts-facename.py
+          python3 tools/patch-wine-enumfonts-facename.py wine
+          grep -q "madeira-bcd: NtGdiEnumFonts face name" wine/dlls/win32u/font.c
+      - name: Build win32u-unix
+        # Keep going so one run reports every broken stage (and caches FEX and
+        # LLVM). "Verify all linked archives exist" still fails the job before
+        # anything is archived if this produced no library.
+        run: bash build/win32u-unix/build.sh 2>&1 | tee "$GITHUB_WORKSPACE/win32u.log"; exit ${PIPESTATUS[0]}
+      - name: Verify ARM64 Wine archives
+        run: |
+          cd app/Madeira
+          for f in libntdll_unix.a libwineserver.a libwin32u_unix.a; do
+            test -s "$f"
+            xcrun lipo "$f" -verify_arch arm64
+          done
+          shasum -a 256 libntdll_unix.a libwineserver.a libwin32u_unix.a > rlport-wine.sha256
+      - name: Save Wine host archives
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            app/Madeira/libntdll_unix.a
+            app/Madeira/libwineserver.a
+            app/Madeira/libwin32u_unix.a
+            app/Madeira/rlport-wine.sha256
+            wine/build-macos/include
+          key: ${{ steps.key.outputs.wine }}
+      - name: Report compilation errors
+        if: failure()
+        run: |
+          for f in wine-native-configure.log wine-native-make.log wine-configure.log make-include.log ntdll.log wineserver.log win32u.log; do
+            if [ -f "$f" ]; then echo "=== $f ==="; tail -n 35 "$f"; fi
+          done
