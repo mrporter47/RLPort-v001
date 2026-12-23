@@ -42,7 +42,15 @@ jobs:
           for p in /usr/local/opt/bison/bin /usr/local/opt/llvm/bin /usr/local/opt/llvm@20/bin /usr/local/opt/llvm@21/bin /usr/local/opt/lld/bin; do
             if [ -d "$p" ]; then export PATH="$p:$PATH"; echo "$p" >> "$GITHUB_PATH"; fi
           done
+          if ! bison --version | head -1 | grep -Eq ' [3-9][0-9]*\.'; then
+            # The system Bison is 2.3. Install only its official bottle, not LLVM or an upgrade.
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install --force-bottle bison
+            p="$(brew --prefix bison)/bin"
+            export PATH="$p:$PATH"
+            echo "$p" >> "$GITHUB_PATH"
+          fi
           bison --version
+          bison --version | head -1 | grep -Eq ' [3-9][0-9]*\.'
           command -v llvm-objcopy
           command -v flex
           xcodebuild -version
@@ -138,13 +146,18 @@ jobs:
           # LOCAL (x86_64 Mac): an x86_64 host's configure defaults to a 32-bit Wine,
           # which macOS cannot build ("gcc -m32 works... no"); arm64 hosts are 64-bit.
           W64=""; [ "$(uname -m)" = x86_64 ] && W64=--enable-win64
-          ../configure $W64 > "$GITHUB_WORKSPACE/wine-native-configure.log" 2>&1 || true
+          ../configure $W64 --disable-tests --without-x --without-freetype --without-fontconfig \
+            --without-opengl --without-vulkan --without-gnutls --without-pcsclite \
+            --without-usb --without-v4l2 --without-gphoto --without-inotify \
+            --without-sane --without-pulse --without-alsa --without-oss \
+            --without-capi --without-cups --without-krb5 --without-ldap \
+            --without-netapi --without-sdl --without-udev --without-unwind \
+            > "$GITHUB_WORKSPACE/wine-native-configure.log" 2>&1 || { tail -n 60 "$GITHUB_WORKSPACE/wine-native-configure.log"; exit 1; }
           # Only the host tools and the generated headers are used from this
           # tree. A full host build also compiles the iOS-only unix sources
           # for macOS, and one failure there used to stop make before widl.
           N=$(sysctl -n hw.ncpu)
-          { make -j"$N" __tools__ && make -j"$N" include; } > "$GITHUB_WORKSPACE/wine-native-make.log" 2>&1 \
-            || make -k -j"$N" >> "$GITHUB_WORKSPACE/wine-native-make.log" 2>&1 || true
+          { make -j"$N" __tools__ && make -j"$N" include; } > "$GITHUB_WORKSPACE/wine-native-make.log" 2>&1 || { tail -n 80 "$GITHUB_WORKSPACE/wine-native-make.log"; exit 1; }
       - name: Verify native build tools
         run: |
           test -x wine/build-native/tools/widl/widl || { tail -n 60 wine-native-configure.log wine-native-make.log; exit 1; }
