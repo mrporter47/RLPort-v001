@@ -1,0 +1,318 @@
+name: RLPort 0.0.2 — DXMT iOS archives
+on:
+  push:
+    branches: [rlport-v002]
+    paths:
+      - .github/workflows/rlport-v002-dxmt.yml
+permissions:
+  contents: read
+concurrency:
+  group: rlport-v002-dxmt
+  cancel-in-progress: false
+jobs:
+  dxmt-ios:
+    if: github.repository == 'mrporter47/RLPort-v001' && !github.event.repository.private
+    runs-on: macos-26-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: MrBouza/bcd-games
+          ref: 14952bb1a83d10d1e9853070aa4fe62d3d8b24e3
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /build/
+            /tools/
+            /tests/host/
+            /madeira-d3d12/
+            /app/Madeira/d3d12/
+      - uses: actions/checkout@v4
+        with:
+          repository: ssig33/bcd-dxmt
+          ref: 55cecd983b1dc224a9cbd84ed4c682eb26a37ac7
+          path: dxmt
+          persist-credentials: false
+          submodules: recursive
+      - name: Verify exact source and host
+        id: key
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = 14952bb1a83d10d1e9853070aa4fe62d3d8b24e3
+          test "$(git -C dxmt rev-parse HEAD)" = 55cecd983b1dc224a9cbd84ed4c682eb26a37ac7
+          if git -C dxmt submodule status --recursive | grep -E '^[+U-]'; then exit 1; fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          key="$(printf '%s\n' "$(xcodebuild -version)" "$(xcrun --sdk iphoneos --show-sdk-version)" | shasum -a 256 | cut -d ' ' -f 1)"
+          echo "dxmt=rlport-v002-dxmt-55cecd9-14952bb-intel-${key}-v1" >> "$GITHUB_OUTPUT"
+      - name: Restore previously verified LLVM 15 archives
+        uses: actions/cache/restore@v4
+        with:
+          key: rlport-v2-macos-26-intel-macOS-X64-abdcfc623eaab278cca4-7f6c268484e1877a3eef-8651d52c21275b91dcb0-6ca32306a905b50a170cd72ed361cb0638142afecb43466aaebbd9e3bd275b32-llvm
+          path: |
+            madeira/toolchains/llvm-ios-build/.madeira-cache.sha256
+            madeira/toolchains/llvm-ios-build/lib/*.a
+            madeira/toolchains/llvm-ios-build/include
+            madeira/toolchains/llvm-project/llvm/include
+          fail-on-cache-miss: true
+      - name: Verify and stage LLVM for DXMT
+        run: |
+          (cd madeira/toolchains/llvm-ios-build && shasum -a 256 -c .madeira-cache.sha256)
+          grep -E '^#define LLVM_VERSION_(MAJOR|MINOR|PATCH)' madeira/toolchains/llvm-ios-build/include/llvm/Config/llvm-config.h
+          grep -Eq '^#define LLVM_VERSION_MAJOR 15$' madeira/toolchains/llvm-ios-build/include/llvm/Config/llvm-config.h
+          for lib in madeira/toolchains/llvm-ios-build/lib/*.a; do xcrun lipo "$lib" -verify_arch arm64; done
+          mkdir -p toolchains
+          ln -s "$GITHUB_WORKSPACE/madeira/toolchains/llvm-ios-build" toolchains/llvm-ios-build
+          ln -s "$GITHUB_WORKSPACE/madeira/toolchains/llvm-project" toolchains/llvm-project
+      - name: Ensure Metal compiler is available
+        run: |
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun -sdk macosx metal --version
+          fi
+      - name: Use public Metal atomics when the compiler needs them (Xcode 27)
+        run: |
+          python3 tools/patch-dxmt-metal-atomics.py --if-needed
+          python3 tests/host/check-dxmt-metal-atomics.py --require-metal
+      - name: Generate DXMT shader headers
+        shell: bash
+        run: |
+          SHADERS="$GITHUB_WORKSPACE/dxmt/src/airconv/shaders"
+          OUT="$GITHUB_WORKSPACE/build/dxmt-ios/shader-headers"
+          mkdir -p "$OUT"
+          cd "$OUT"
+          for s in air_msad air_samplepos air_tessellation; do
+            xcrun -sdk macosx metal -o "$s.air" -c "$SHADERS/$s.metal" \
+              -std=metal3.1 --target=air64-apple-macos14.0
+            # meson passes `xxd -n <basename>`; that flag is not in every xxd,
+            # so rename the symbols instead (air_msad_air -> air_msad).
+            xxd -i "$s.air" | sed "s/${s}_air/${s}/g" > "$s.h"
+          done
+          ls -la
+      - name: Validate the already-used Apple shader converter
+        shell: bash
+        run: |
+          # Only Apple's licensed converter dylib, not any EAC, Epic, or game file.
+          # Exact SHA256 is identical to the supplied RLPort 0.0.1 base.
+          LIB=app/Madeira/d3d12/libmetalirconverter.dylib
+          EXPECTED=0d1539d7158b3337607cef6702cdc228ec8ff4122f51d1f5643b72b6593516f1
+          if ! printf '%s  %s\n' "$EXPECTED" "$LIB" | shasum -a 256 -c -; then
+            IPA="$RUNNER_TEMP/msc-upstream.ipa"
+            trap 'rm -f "$IPA"' EXIT
+            curl -fsSL --retry 2 -o "$IPA" https://github.com/User-8753102/madeira-linux/releases/download/0.2.183-eac/Madeira-0.2.183-eac.ipa
+            echo "c39ed9209e2a38741cd11a91225f98624eadd6e3c2645052fbd087f61817a3f2  $IPA" | shasum -a 256 -c -
+            unzip -p "$IPA" 'Payload/Madeira.app/d3d12/libmetalirconverter.dylib' > "$LIB"
+          fi
+          printf '%s  %s\n' "$EXPECTED" "$LIB" | shasum -a 256 -c -
+          xcrun lipo "$LIB" -verify_arch arm64
+          sed -i '' 's/local ios_lib_sha="073f903be98e973ff38f4d79f2c48d61ef938754a77b1caedda79c9f05a068c2"/local ios_lib_sha="0d1539d7158b3337607cef6702cdc228ec8ff4122f51d1f5643b72b6593516f1"/' build/madeira-d3d12/deps.sh
+          test -s app/Madeira/d3d12/METAL-SHADER-CONVERTER-AGREEMENT.txt
+      - name: Locate Metal Shader Converter headers
+        shell: bash
+        run: |
+          INC="$GITHUB_WORKSPACE/madeira-d3d12/third_party/metal-shader-converter/include"
+          if ! bash -c 'source build/madeira-d3d12/deps.sh'; then
+            echo "::error::the vendored Metal Shader Converter does not match its pinned hashes (build/madeira-d3d12/deps.sh)"
+            exit 1
+          fi
+          echo "MADEIRA_MSC_INCLUDE=$INC" >> "$GITHUB_ENV"
+          V=$(grep -E "define IR_VERSION_(MAJOR|MINOR|PATCH)" "$INC/metal_irconverter/ir_version.h" | awk '{print $3}' | paste -sd. -)
+          echo "::notice::Metal Shader Converter $V from the repository: headers vendored, iOS library tracked"
+      - name: Patch DXMT present pacing with 30/40 FPS modes
+        run: python3 tools/patch-dxmt-frame-limits.py
+      - name: Patch DXMT with frame generation
+        run: python3 tools/patch-dxmt-framegen.py
+      - name: Patch DXMT with GPU fault attribution
+        run: python3 tools/patch-dxmt-gpu-fault-info.py
+      - name: Patch DXMT buffer->texture blits with a depth/stencil aspect
+        run: python3 tools/patch-dxmt-b2t-aspect.py
+      - name: Patch DXMT with DXIL tessellation emulation
+        run: python3 tools/patch-dxmt-dxil-tess.py
+      - name: Patch DXMT constant buffers bound short
+        run: python3 tools/patch-dxmt-cb-short.py
+      - name: Patch DXMT to realign 16-bit index ranges
+        run: python3 tools/patch-dxmt-idx-align.py
+      - name: Patch DXMT vertex fetch bounds
+        run: python3 tools/patch-dxmt-vfetch-bounds.py
+      - name: Patch DXMT byte-aligned vertex fetch
+        run: python3 tools/patch-dxmt-vb-align.py
+      - name: Patch DXMT context state swap
+        run: python3 tools/patch-dxmt-context-state-swap.py
+      - name: Patch DXMT CopyStructureCount without a buffer
+        run: python3 tools/patch-dxmt-copy-structure-count.py
+      - name: Patch DXMT render target views on a buffer
+        run: python3 tools/patch-dxmt-buffer-rtv.py
+      - name: Patch DXMT SRV GetDesc mip count
+        run: python3 tools/patch-dxmt-srv-getdesc-mips.py
+      - name: Patch DXMT GS/TS draw-argument marshal loops
+        run: python3 tools/patch-dxmt-gsts-marshal.py
+      - name: Patch DXMT d3d9.customDriver
+        run: python3 tools/patch-dxmt-d3d9-custom-driver.py
+      - name: Patch DXMT layer format
+        run: python3 tools/patch-dxmt-layer-format.py
+      - name: Patch DXMT tiny fullscreen window
+        run: python3 tools/patch-dxmt-wsi-tiny-fullscreen.py
+      - name: Patch DXMT D3D9 fullscreen extent
+        run: python3 tools/patch-dxmt-fullscreen-extent.py
+      - name: Patch DXMT D3D9 index-buffer range refresh
+        run: python3 tools/patch-dxmt-d9-ib-range.py
+      - name: Patch DXMT D3D9 vertex-buffer range refresh
+        run: python3 tools/patch-dxmt-d9-vb-range.py
+      - name: Patch DXMT D3D9 query park time
+        run: python3 tools/patch-dxmt-d3d9-query-park.py
+      - name: Patch DXMT D3D9 texture format log
+        run: python3 tools/patch-dxmt-d9-texfmt-log.py
+      - name: Patch DXMT D3D9 stuck query report
+        run: python3 tools/patch-dxmt-d9-query-stuck.py
+      - name: Patch DXMT D3D11 stuck query report
+        run: python3 tools/patch-dxmt-d11-query-stuck.py
+      - name: Patch DXMT D3D11 event query parking
+        run: python3 tools/patch-dxmt-d11-query-park.py
+      - name: Patch DXMT D3D9 SM3 vertex interface
+        run: python3 tools/patch-dxmt-d9-sm3-vs-interface.py
+      - name: Patch DXMT D3D9 lock statistics
+        run: python3 tools/patch-dxmt-d9-lock-stats.py
+      - name: Patch DXMT D3D9 batch safety
+        run: python3 tools/patch-dxmt-d9-batch-safety.py
+      - name: Patch DXMT airconv unhandled DXBC opcode guard
+        run: python3 tools/patch-dxmt-airconv-unhandled-op.py
+      - name: Patch DXMT mesh pipeline failures
+        run: python3 tools/patch-dxmt-tess-pso-failed.py
+      - name: Patch DXMT ordinary graphics pipeline failures
+        run: python3 tools/patch-dxmt-d11-graphics-pso-failed.py
+      - name: Patch DXMT UpdateSubresource on a staging buffer
+        run: python3 tools/patch-dxmt-update-subresource-staging.py
+      - name: Patch DXMT swap chain rotation
+        run: python3 tools/patch-dxmt-d11-swapchain-rotation.py
+      - name: Patch DXMT opt-in x64 swapchain entries
+        run: python3 tools/patch-dxmt-x64-swapchain-entry.py
+      - name: Patch DXMT texture size limits
+        run: |
+          python3 tools/patch-dxmt-texture-limit.py
+          python3 tools/patch-dxmt-internal-texture-limit.py
+      - name: Patch DXMT view private references (opt-in)
+        run: python3 tools/patch-dxmt-view-private-ref.py
+      - name: Patch DXMT Lossless Scaling frame generation (opt-in)
+        run: python3 tools/patch-dxmt-lsfg.py
+      - name: Patch DXMT to mark the frames frame generation made
+        run: python3 tools/patch-dxmt-frames-made.py
+      - name: Patch DXMT fault info
+        run: python3 tools/patch-dxmt-d3d11-fault-info.py
+      - name: Patch airconv lean SM50 shaders
+        run: python3 tools/patch-airconv-sm50-lean.py
+      - name: Patch winemetal includes for the new layout
+        run: python3 tools/patch-winemetal-layout.py
+      - name: Patch winemetal shared textures for iOS
+        run: python3 tools/patch-winemetal-ios-shared-texture.py
+      - name: Patch winemetal RAM cap for 8 GB devices
+        run: python3 tools/patch-winemetal-ram-cap.py
+      - name: Patch airconv float experiments
+        run: python3 tools/patch-airconv-float-experiments.py
+      - name: Patch airconv texture load bounds
+        run: python3 tools/patch-airconv-ld-bounds.py
+      - name: Patch airconv typed UAV store bounds
+        run: python3 tools/patch-airconv-uav-store-bounds.py
+      - name: Patch winemetal luminance probe
+        run: python3 tools/patch-winemetal-lum-probe.py
+      - name: Patch winemetal readback census
+        run: python3 tools/patch-winemetal-readback-census.py
+      - name: Patch winemetal probe safe read
+        run: python3 tools/patch-winemetal-probe-safe-read.py
+      - name: Patch winemetal sampler reduction
+        run: python3 tools/patch-winemetal-sampler-reduction.py
+      - name: Patch winemetal pipeline cache warm-up
+        run: python3 tools/patch-winemetal-pso-warm.py
+      - name: Patch winemetal native shader-cache access
+        run: python3 tools/patch-winemetal-sc-native.py
+      - name: Patch winemetal empty fragment function
+        run: python3 tools/patch-winemetal-null-fragment.py
+      - name: Patch winemetal impossible texture sizes
+        run: python3 tools/patch-winemetal-mtl-tex-fail.py
+      - name: Patch winemetal GPU error description
+        run: python3 tools/patch-winemetal-gpu-error-info.py
+      - name: Patch winemetal GPU timeline for [frame]
+        run: python3 tools/patch-winemetal-gpu-span.py
+      - name: Patch airconv God of War experiments
+        run: python3 tools/patch-airconv-gow-experiments.py
+      - name: Patch airconv geometry shader input system values
+        run: python3 tools/patch-airconv-gs-input-siv.py
+      - name: Patch airconv DEC3N and UDEC3 vertex formats
+        run: python3 tools/patch-airconv-dec3n.py
+      - name: Patch airconv D3D9 point size in triangle pipelines
+        run: python3 tools/patch-airconv-d9-psize-topology.py
+      - name: Patch airconv geometry shader instance id
+        run: python3 tools/patch-airconv-gs-instance-id.py
+      - name: Patch winemetal GPU trace and render-pass experiment
+        run: python3 tools/patch-winemetal-gpu-trace.py
+      - name: Patch winemetal GPU stall watch and slow-frame trace
+        run: python3 tools/patch-winemetal-gpu-stall.py
+      - name: Patch winemetal GPU time for 32-bit callers
+        run: python3 tools/patch-winemetal-ctl-gpu-time-wow64.py
+      - name: Patch winemetal lean render-pass descriptors
+        run: python3 tools/patch-winemetal-rp-lean.py
+      - name: Patch winemetal frame cap for the power governor
+        run: python3 tools/patch-winemetal-fps-cap.py
+      - name: Patch winemetal frame-time ring
+        run: python3 tools/patch-winemetal-frame-ring.py
+      - name: Patch winemetal GL presents
+        run: python3 tools/patch-winemetal-gl-present.py
+      - name: Patch winemetal late render-pass store actions
+        run: python3 tools/patch-winemetal-rp-store.py
+      - name: Patch winemetal untracked placement heaps
+        run: python3 tools/patch-winemetal-heap-untracked.py
+      - name: Patch winemetal weak shader-cache SPI
+        run: python3 tools/patch-winemetal-cache-spi-weak.py
+      - name: Patch winemetal frame generation below iOS 26
+        run: python3 tools/patch-winemetal-framegen-ios26.py
+      - name: Patch winemetal frame generation live control
+        run: python3 tools/patch-winemetal-framegen-live.py
+      - name: Patch winemetal pause while inactive
+        run: python3 tools/patch-winemetal-pause-inactive.py
+      - name: Patch winemetal present-fx
+        run: python3 tools/patch-winemetal-present-fx.py
+      - name: Patch winemetal Lossless Scaling pacing
+        run: python3 tools/patch-winemetal-lsfg-pacing.py
+      - name: Patch winemetal VideoToolbox frame interpolation (experiment, opt-in)
+        run: python3 tools/patch-winemetal-vt-interp.py
+      - name: Patch winemetal to count the frames frame generation made apart
+        run: python3 tools/patch-winemetal-frames-made.py
+      - name: Patch winemetal for opt-in Metal Post-FX
+        run: python3 tools/patch-winemetal-postfx.py
+      - name: Build dxmt-ios
+        shell: bash
+        run: |
+          set +e
+          bash build/dxmt-ios/build.sh
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            for f in build/dxmt-ios/obj/*.err; do
+              [ -s "$f" ] || continue
+              grep -q "error:" "$f" || continue
+              echo "===== $f ====="
+              grep -m 10 -B2 -A6 "error:" "$f"
+            done
+          fi
+          exit "$rc"
+      - name: Combine DXMT + LLVM into libdxmt_combined.a
+        shell: bash
+        run: |
+          cd build/dxmt-ios
+          xcrun -sdk iphoneos libtool -static -o libdxmt_combined.a \
+            obj/*.o "$GITHUB_WORKSPACE"/toolchains/llvm-ios-build/lib/*.a
+          cp libdxmt_combined.a "$GITHUB_WORKSPACE/app/Madeira/"
+          echo "::notice::libdxmt_combined.a $(wc -c < libdxmt_combined.a | tr -d ' ') bytes"
+      - name: Verify combined DXMT archive
+        run: |
+          cd app/Madeira
+          test -s libdxmt_combined.a
+          xcrun lipo libdxmt_combined.a -verify_arch arm64
+          shasum -a 256 libdxmt_combined.a > rlport-dxmt.sha256
+      - name: Save verified DXMT archive
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            app/Madeira/libdxmt_combined.a
+            app/Madeira/rlport-dxmt.sha256
+          key: ${{ steps.key.outputs.dxmt }}
